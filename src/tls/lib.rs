@@ -31,7 +31,7 @@ use rustls::crypto::CryptoProvider;
 use rustls::ClientConfig;
 use rustls::ServerConfig;
 
-static MESH_CIPHER_SUITES: LazyLock<Vec<String>> = LazyLock::new(|| {
+pub static MESH_CIPHER_SUITES: LazyLock<Vec<String>> = LazyLock::new(|| {
     env::var("MESH_CIPHER_SUITES")
         .ok()
         .map(|s| {
