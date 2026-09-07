@@ -465,7 +465,10 @@ pub mod tests {
         #[test]
         fn single_tls13_suite() {
             let result = parse(&[s("TLS_AES_256_GCM_SHA384")]).unwrap();
-            assert_eq!(suite_names(&result), vec![CipherSuite::TLS13_AES_256_GCM_SHA384]);
+            assert_eq!(
+                suite_names(&result),
+                vec![CipherSuite::TLS13_AES_256_GCM_SHA384]
+            );
         }
 
         #[test]
