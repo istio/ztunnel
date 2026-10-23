@@ -56,6 +56,8 @@ pub struct Metrics {
 
     /// Tracks idle connection series so they can be evicted. None when eviction is disabled.
     evictor: Option<crate::metrics::evict::Evictor>,
+    /// Counts how many times ztunnel detected its own certificate as revoked in loaded CRLs.
+    pub own_cert_revoked: Counter,
 }
 
 #[derive(Clone, Copy, Default, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
@@ -435,6 +437,13 @@ impl Metrics {
             crl_untracked_connections.clone(),
         );
 
+        let own_cert_revoked = Counter::default();
+        registry.register(
+            "own_cert_revoked",
+            "Number of times ztunnel detected its own certificate as revoked in loaded CRLs (unstable)", 
+            own_cert_revoked.clone()
+        );
+
         Self {
             connection_opens,
             connection_close,
@@ -447,6 +456,7 @@ impl Metrics {
             crl_policy_rejections,
             crl_untracked_connections,
             evictor: (!ttl.is_zero()).then(|| crate::metrics::evict::Evictor::new(ttl)),
+            own_cert_revoked,
         }
     }
 
@@ -485,6 +495,8 @@ impl Metrics {
             crl_untracked_connections: _,
             on_demand_dns: _, // Not tied to a connection; see Evictor::pin_on_demand_dns.
             evictor: _,
+            // Revocation state is global, not per-connection.
+            own_cert_revoked: _,
         } = self;
         connection_opens.remove(l);
         connection_close.remove(l);
@@ -512,6 +524,10 @@ impl Metrics {
         self.crl_untracked_connections
             .get_or_create(&CrlLabels { reporter })
             .inc();
+    }
+
+    pub fn record_own_cert_revoked(&self) {
+        self.own_cert_revoked.inc();
     }
 }
 
