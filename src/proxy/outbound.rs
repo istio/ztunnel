@@ -2478,7 +2478,6 @@ mod tests {
             http::StatusCode::GATEWAY_TIMEOUT
         )));
         assert!(!retriable(&Error::CertificateRevoked));
-        assert!(!retriable(&Error::WorkloadHBONEPoolDraining));
 
         assert!(!retriable(&Error::SelfCall));
         assert!(!retriable(&Error::NoWorkloadEndpoints(
