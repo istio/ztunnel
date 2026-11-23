@@ -56,8 +56,10 @@ pub struct Metrics {
 
     /// Tracks idle connection series so they can be evicted. None when eviction is disabled.
     evictor: Option<crate::metrics::evict::Evictor>,
-    /// Counts how many times ztunnel detected its own certificate as revoked in loaded CRLs.
-    pub own_cert_revoked: Counter,
+    /// Number of managed workload certificates currently revoked in loaded CRLs.
+    pub own_cert_revoked: Gauge,
+    /// Number of independent revocation episodes: how many times `own_cert_revoked` left 0.
+    pub own_cert_revoked_episodes: Counter,
 }
 
 #[derive(Clone, Copy, Default, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
@@ -437,11 +439,18 @@ impl Metrics {
             crl_untracked_connections.clone(),
         );
 
-        let own_cert_revoked = Counter::default();
+        let own_cert_revoked = Gauge::default();
         registry.register(
             "own_cert_revoked",
-            "Number of times ztunnel detected its own certificate as revoked in loaded CRLs (unstable)", 
-            own_cert_revoked.clone()
+            "Number of managed workload certificates currently revoked in loaded CRLs (unstable)",
+            own_cert_revoked.clone(),
+        );
+
+        let own_cert_revoked_episodes = Counter::default();
+        registry.register(
+            "own_cert_revoked_episodes",
+            "Number of revocation episodes: times there has been at least one managed workload certificate revoked (unstable)", 
+            own_cert_revoked_episodes.clone()
         );
 
         Self {
@@ -457,6 +466,7 @@ impl Metrics {
             crl_untracked_connections,
             evictor: (!ttl.is_zero()).then(|| crate::metrics::evict::Evictor::new(ttl)),
             own_cert_revoked,
+            own_cert_revoked_episodes,
         }
     }
 
@@ -497,6 +507,7 @@ impl Metrics {
             evictor: _,
             // Revocation state is global, not per-connection.
             own_cert_revoked: _,
+            own_cert_revoked_episodes: _,
         } = self;
         connection_opens.remove(l);
         connection_close.remove(l);
@@ -526,8 +537,14 @@ impl Metrics {
             .inc();
     }
 
-    pub fn record_own_cert_revoked(&self) {
-        self.own_cert_revoked.inc();
+    /// Sync revocation metrics after a change in the manager workload revoked certificates.
+    /// Gauge always reflect current number of revoked certificates.
+    /// Counter tracks episodes (new episode when gauge goes from 0 to more than 0)
+    pub fn update_own_cert_revocation_state(&self, prev_count: usize, new_count: usize) {
+        self.own_cert_revoked.set(new_count as i64);
+        if prev_count == 0 && new_count > 0 {
+            self.own_cert_revoked_episodes.inc();
+        }
     }
 }
 
@@ -977,7 +994,7 @@ fn to_value<T: AsRef<str>>(t: &T) -> impl Value + '_ {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proxy::h2::Teardown;
+    use crate::{proxy::h2::Teardown, test_helpers::helpers::test_proxy_metrics};
     use prometheus_client::encoding::text::encode;
     use std::time::Duration;
 
@@ -1140,5 +1157,34 @@ mod tests {
         assert!(has_series(&out), "series exported one last time:\n{out}");
         let out = scrape(&metrics);
         assert!(!has_series(&out), "series evicted after TTL:\n{out}");
+    }
+    #[test]
+    fn test_own_cert_revocation_episode_semantics() {
+        let metrics = test_proxy_metrics();
+
+        // No-op: 0 -> 0
+        metrics.update_own_cert_revocation_state(0, 0);
+        assert_eq!(metrics.own_cert_revoked.get(), 0);
+        assert_eq!(metrics.own_cert_revoked_episodes.get(), 0);
+
+        // 0 -> 2: Episode 1 starts
+        metrics.update_own_cert_revocation_state(0, 2);
+        assert_eq!(metrics.own_cert_revoked.get(), 2);
+        assert_eq!(metrics.own_cert_revoked_episodes.get(), 1);
+
+        //2 -> 1: Same episode
+        metrics.update_own_cert_revocation_state(2, 1);
+        assert_eq!(metrics.own_cert_revoked.get(), 1);
+        assert_eq!(metrics.own_cert_revoked_episodes.get(), 1);
+
+        //1 -> 0: Episode ends
+        metrics.update_own_cert_revocation_state(1, 0);
+        assert_eq!(metrics.own_cert_revoked.get(), 0);
+        assert_eq!(metrics.own_cert_revoked_episodes.get(), 1);
+
+        // 0 -> 1: Episode 2 starts
+        metrics.update_own_cert_revocation_state(0, 1);
+        assert_eq!(metrics.own_cert_revoked.get(), 1);
+        assert_eq!(metrics.own_cert_revoked_episodes.get(), 2);
     }
 }
