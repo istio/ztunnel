@@ -490,6 +490,19 @@ impl ServiceStore {
         vip: &NetworkAddress,
         ns: Option<&Strng>,
     ) -> Option<Arc<Service>> {
+        self.get_best_by_exact_vip(vip, ns)
+            .or_else(|| self.get_best_by_cidr_vip(vip, ns))
+    }
+
+    /// Returns the "best" [Service] whose VIP is exactly `vip`, without the CIDR fallback
+    /// (see [Self::get_best_by_vip]). Callers that resolve an address which may belong to a
+    /// workload use this and [Self::get_best_by_cidr_vip] separately, so a CIDR VIP covering
+    /// a whole range cannot take precedence over a known workload.
+    pub fn get_best_by_exact_vip(
+        &self,
+        vip: &NetworkAddress,
+        ns: Option<&Strng>,
+    ) -> Option<Arc<Service>> {
         if let Some(services) = self.by_vip.get(vip) {
             // only return a service that is visible to the passed in workload's namespace
             if let Some(m) = ServiceMatch::find_best_match(
@@ -512,13 +525,13 @@ impl ServiceStore {
                 return Some(m.clone());
             }
         }
-        self.get_best_by_cidr_vip(vip, ns)
+        None
     }
 
     /// Picks the best CIDR-VIP match for `vip`. Ranking is lexicographic over
     /// `(in_namespace, prefix_len, canonical)` — a less-specific CIDR in the
     /// client's namespace beats a more-specific CIDR in a different namespace.
-    fn get_best_by_cidr_vip(
+    pub fn get_best_by_cidr_vip(
         &self,
         vip: &NetworkAddress,
         ns: Option<&Strng>,
