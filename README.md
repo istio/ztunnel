@@ -45,27 +45,37 @@ In all options, only TLS 1.3 with cipher suites `TLS13_AES_256_GCM_SHA384` and `
 
 #### Cipher suite configuration
 
-The default cipher suites can be overridden at startup with the `MESH_CIPHER_SUITES` environment variable.
+The cipher suites can be selected and ordered at startup with the `MESH_CIPHER_SUITES` environment variable.
 The value is a comma-separated list of TLS 1.3 cipher suite names (case-sensitive, whitespace around names is trimmed):
 
 ```shell
-MESH_CIPHER_SUITES=TLS_AES_256_GCM_SHA384,TLS_CHACHA20_POLY1305_SHA256
+MESH_CIPHER_SUITES=TLS_AES_256_GCM_SHA384
 ```
 
-Accepted names (the complete set of TLS 1.3 suites defined by RFC 8446):
+Accepted names:
 
-| Name | Suite |
-|------|-------|
-| `TLS_AES_256_GCM_SHA384` | AES-256-GCM with SHA-384 |
-| `TLS_AES_128_GCM_SHA256` | AES-128-GCM with SHA-256 |
-| `TLS_CHACHA20_POLY1305_SHA256` | ChaCha20-Poly1305 with SHA-256 |
+| Name | Suite | Default |
+|------|-------|---------|
+| `TLS_AES_256_GCM_SHA384` | AES-256-GCM with SHA-384 | yes |
+| `TLS_AES_128_GCM_SHA256` | AES-128-GCM with SHA-256 | yes |
+| `TLS_CHACHA20_POLY1305_SHA256` | ChaCha20-Poly1305 with SHA-256 (not with `boring`) | no |
 
-When set, the specified suites **replace** the defaults entirely. Input order is preserved and determines server preference.
+When set, the specified suites **replace** the defaults entirely. Input order is preserved and is used as
+ztunnel's preference when it acts as the TLS client; as a server, ztunnel follows the client's preference.
 Unrecognized names are logged as warnings and skipped. If all names are unrecognized, the defaults are used.
 
-This variable is ignored when using the `boring` provider (BoringSSL FIPS uses fixed cipher suites).
+When at least one valid suite is configured, only TLS 1.3 is used, even if `TLS12_ENABLED=true` (a warning is logged).
 
-The configured suites are visible in the `/config_dump` admin endpoint under `cipherSuites`.
+The setting applies to all TLS connections made by ztunnel: inbound and outbound HBONE, and the control plane connection to istiod.
+
+With the `boring` provider, the suites are selected from the FIPS provider's own suite list, so FIPS suites can be
+removed or reordered but never added; `TLS_CHACHA20_POLY1305_SHA256` is not accepted.
+
+All ztunnel instances in a mesh should use the same value; instances without a suite in common cannot connect to each other.
+To change the value without an outage, roll out in two steps: first a value containing both the old and the new suites,
+then the new value.
+
+The suites in effect are visible, by the same names, in the `/config_dump` admin endpoint under `meshTls.cipherSuites`.
 
 #### `boring` FIPS
 
