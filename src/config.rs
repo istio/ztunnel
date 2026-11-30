@@ -212,7 +212,6 @@ impl serde::Serialize for MetadataVector {
 pub struct MeshTlsConfig {
     pub crypto_provider: String,
     pub tls12_enabled: bool,
-    pub compliance_policy: String,
     pub cipher_suites: Vec<String>,
 }
 
@@ -997,9 +996,8 @@ pub fn construct_config(pc: ProxyConfig) -> Result<Config, Error> {
 
         mesh_tls: MeshTlsConfig {
             crypto_provider: crate::tls::CRYPTO_PROVIDER.to_string(),
-            tls12_enabled: *crate::TLS12_ENABLED,
-            compliance_policy: crate::COMPLIANCE_POLICY.clone(),
-            cipher_suites: crate::tls::MESH_CIPHER_SUITES.clone(),
+            tls12_enabled: crate::tls::tls_versions().contains(&&rustls::version::TLS12),
+            cipher_suites: crate::tls::cipher_suites().to_vec(),
         },
     })
 }
