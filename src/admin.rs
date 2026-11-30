@@ -557,8 +557,7 @@ fn base64_encode(data: String) -> String {
 }
 
 /// Evicts connection series that have been idle for at least the `ttl` query parameter (a
-/// duration such as `30s`; `0s` evicts everything without an open connection), instead of the
-/// configured TTL.
+/// duration of at least 1s), instead of the configured TTL.
 fn handle_evict<T>(evict: &[Arc<dyn Evictable>], req: &Request<T>) -> Response<Full<Bytes>> {
     use hyper::StatusCode;
     if req.method() != hyper::Method::POST {
@@ -586,6 +585,15 @@ fn handle_evict<T>(evict: &[Arc<dyn Evictable>], req: &Request<T>) -> Response<F
             );
         }
     };
+    if ttl < crate::config::MIN_METRICS_EVICTION_TTL {
+        return plaintext_response(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "ttl must be at least {:?}\n",
+                crate::config::MIN_METRICS_EVICTION_TTL
+            ),
+        );
+    }
     match evict
         .iter()
         .filter_map(|m| m.evict_idle(ttl))
@@ -1061,17 +1069,17 @@ mod tests {
         assert_eq!(call(&on, "GET", "/metrics/evict?ttl=0s").await.0, 405);
         assert_eq!(call(&on, "POST", "/metrics/evict").await.0, 400);
         assert_eq!(call(&on, "POST", "/metrics/evict?ttl=nope").await.0, 400);
-        // Not idle for an hour yet, so nothing goes; with a zero ttl, it does.
+        assert_eq!(call(&on, "POST", "/metrics/evict?ttl=0s").await.0, 400);
+        assert_eq!(call(&on, "POST", "/metrics/evict?ttl=500ms").await.0, 400);
+        // Not idle for an hour yet, so nothing goes.
         let (status, body) = call(&on, "POST", "/metrics/evict?ttl=1h").await;
         assert_eq!((status, body.as_str()), (200, "evicted 0 series sets\n"));
-        let (status, body) = call(&on, "POST", "/metrics/evict?ttl=0s").await;
-        assert_eq!((status, body.as_str()), (200, "evicted 1 series sets\n"));
 
         // Eviction disabled.
         let off: Vec<Arc<dyn Evictable>> = vec![Arc::new(crate::proxy::Metrics::new(
             &mut prometheus_client::registry::Registry::default(),
         ))];
-        assert_eq!(call(&off, "POST", "/metrics/evict?ttl=0s").await.0, 409);
-        assert_eq!(call(&[], "POST", "/metrics/evict?ttl=0s").await.0, 409);
+        assert_eq!(call(&off, "POST", "/metrics/evict?ttl=1s").await.0, 409);
+        assert_eq!(call(&[], "POST", "/metrics/evict?ttl=1s").await.0, 409);
     }
 }
