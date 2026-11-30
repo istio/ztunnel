@@ -100,11 +100,11 @@ impl Metrics {
         self.epoch.elapsed().as_millis() as u64
     }
 
-    /// Records that `labels` is about to be written. Call before creating the series, so a
-    /// concurrent sweep cannot evict it in between.
-    fn touch(&self, labels: &DnsLabels) {
+    /// Records a use of `labels`. `write` updates its series, and runs while the series is
+    /// protected from a concurrent sweep.
+    fn touch(&self, labels: &DnsLabels, write: impl FnOnce()) {
         if self.ttl.is_zero() {
-            return;
+            return write();
         }
         let now = self.now_ms();
         {
@@ -113,15 +113,14 @@ impl Metrics {
                 if now.saturating_sub(t.load(Ordering::Relaxed)) >= TOUCH_GRANULARITY_MS {
                     t.store(now, Ordering::Relaxed);
                 }
-                return;
+                return write();
             }
         }
-        self.last_used
-            .write()
-            .expect("dns metrics lock")
-            .entry(labels.clone())
+        let mut m = self.last_used.write().expect("dns metrics lock");
+        m.entry(labels.clone())
             .or_default()
             .store(now, Ordering::Relaxed);
+        write();
     }
 
     fn sweep(&self, ttl: Duration) -> usize {
@@ -197,8 +196,9 @@ pub struct DnsRequest<'a> {
 impl Recorder<DnsRequest<'_>, u64> for Metrics {
     fn record(&self, reason: &DnsRequest, count: u64) {
         let labels = DnsLabels::from(reason);
-        self.touch(&labels);
-        self.requests.get_or_create(&labels).inc_by(count);
+        self.touch(&labels, || {
+            self.requests.get_or_create(&labels).inc_by(count);
+        });
     }
 }
 
@@ -221,8 +221,9 @@ pub struct ForwardedRequest<'a> {
 impl Recorder<ForwardedRequest<'_>, u64> for Metrics {
     fn record(&self, reason: &ForwardedRequest, count: u64) {
         let labels = DnsLabels::from(reason);
-        self.touch(&labels);
-        self.forwarded_requests.get_or_create(&labels).inc_by(count);
+        self.touch(&labels, || {
+            self.forwarded_requests.get_or_create(&labels).inc_by(count);
+        });
     }
 }
 
@@ -245,8 +246,9 @@ pub struct ForwardedFailure<'a> {
 impl Recorder<ForwardedFailure<'_>, u64> for Metrics {
     fn record(&self, reason: &ForwardedFailure, count: u64) {
         let labels = DnsLabels::from(reason);
-        self.touch(&labels);
-        self.forwarded_failures.get_or_create(&labels).inc_by(count);
+        self.touch(&labels, || {
+            self.forwarded_failures.get_or_create(&labels).inc_by(count);
+        });
     }
 }
 
@@ -269,10 +271,11 @@ pub struct ForwardedDuration<'a> {
 impl Recorder<ForwardedDuration<'_>, Duration> for Metrics {
     fn record(&self, reason: &ForwardedDuration, duration: Duration) {
         let labels = DnsLabels::from(reason);
-        self.touch(&labels);
-        self.forwarded_duration
-            .get_or_create(&labels)
-            .observe(duration.as_secs_f64());
+        self.touch(&labels, || {
+            self.forwarded_duration
+                .get_or_create(&labels)
+                .observe(duration.as_secs_f64());
+        });
     }
 }
 
@@ -304,7 +307,7 @@ mod tests {
         let m = Metrics::with_eviction_ttl(&mut Registry::default(), Duration::from_secs(3600));
         let (a, b) = (labels("a"), labels("b"));
         for l in [&a, &b] {
-            m.touch(l);
+            m.touch(l, || {});
             m.requests.get_or_create(l).inc();
             m.forwarded_requests.get_or_create(l).inc();
             m.forwarded_failures.get_or_create(l).inc();
@@ -315,7 +318,7 @@ mod tests {
         m.evict_idle(Duration::from_secs(3600));
         assert!(m.requests.get(&a).is_some());
 
-        m.touch(&b);
+        m.touch(&b, || {});
         assert_eq!(m.sweep(Duration::ZERO), 2);
         for l in [&a, &b] {
             assert!(m.requests.get(l).is_none());
@@ -329,7 +332,7 @@ mod tests {
     fn disabled_without_ttl() {
         let m = Metrics::new(&mut Registry::default());
         let l = labels("a");
-        m.touch(&l);
+        m.touch(&l, || {});
         m.requests.get_or_create(&l).inc();
         assert_eq!(m.evict_idle(Duration::ZERO), None);
         assert!(m.requests.get(&l).is_some());

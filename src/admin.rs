@@ -1055,7 +1055,7 @@ mod tests {
         let tl = crate::proxy::CommonTrafficLabels::default();
         let e = m.evictor().unwrap();
         e.connection_opened(&tl);
-        e.connection_closed(&tl, &tl);
+        e.connection_closed(&tl, &tl, || {});
         let on: Vec<Arc<dyn Evictable>> = vec![m.clone()];
 
         assert_eq!(call(&on, "GET", "/metrics/evict?ttl=0s").await.0, 405);

@@ -466,10 +466,13 @@ impl Metrics {
     }
 
     pub fn record_on_demand_dns(&self, labels: &OnDemandDnsLabels) {
-        if let Some(e) = &self.evictor {
-            e.on_demand_dns_used(labels);
+        let write = || {
+            self.on_demand_dns.get_or_create(labels).inc();
+        };
+        match &self.evictor {
+            Some(e) => e.on_demand_dns_used(labels, write),
+            None => write(),
         }
-        self.on_demand_dns.get_or_create(labels).inc();
     }
 
     fn remove_series(&self, l: &CommonTrafficLabels) {
@@ -706,11 +709,13 @@ impl ConnectionResultBuilder {
     pub fn record_retry<E: std::error::Error + 'static>(&self, err: &E) {
         let mut tl = self.tl.clone();
         tl.response_flags = failure_reason(err);
-        // Track before incrementing, so a concurrent sweep cannot evict the series in between.
-        if let Some(e) = &self.metrics.evictor {
-            e.touch(&tl);
+        let write = || {
+            self.metrics.connection_retries.get_or_create(&tl).inc();
+        };
+        match &self.metrics.evictor {
+            Some(e) => e.touch(&tl, write),
+            None => write(),
         }
-        self.metrics.connection_retries.get_or_create(&tl).inc();
         event!(
             target: "access",
             parent: None,
@@ -841,26 +846,26 @@ impl ConnectionResult {
         self.recorded = true;
         let tl = &self.tl;
 
-        // Track before incrementing, so a concurrent sweep cannot evict the series in between and
-        // lose the increment.
-        if let (Some(e), Some(open_tl)) = (&self.metrics.evictor, &self.open_tl) {
-            e.connection_closed(open_tl, tl);
-        }
+        let write = || {
+            // Unconditionally record the connection was closed
+            self.metrics.connection_close.get_or_create(tl).inc();
 
-        // Unconditionally record the connection was closed
-        self.metrics.connection_close.get_or_create(tl).inc();
-
-        if matches!(
-            tl.response_flags,
-            ResponseFlags::ConnectionFailure
-                | ResponseFlags::AuthorizationPolicyDenied
-                | ResponseFlags::TlsFailure
-                | ResponseFlags::Http2HandshakeFailure
-                | ResponseFlags::NetworkPolicyError
-                | ResponseFlags::IdentityError
-                | ResponseFlags::CertificateRevoked
-        ) {
-            self.metrics.connection_failures.get_or_create(tl).inc();
+            if matches!(
+                tl.response_flags,
+                ResponseFlags::ConnectionFailure
+                    | ResponseFlags::AuthorizationPolicyDenied
+                    | ResponseFlags::TlsFailure
+                    | ResponseFlags::Http2HandshakeFailure
+                    | ResponseFlags::NetworkPolicyError
+                    | ResponseFlags::IdentityError
+                    | ResponseFlags::CertificateRevoked
+            ) {
+                self.metrics.connection_failures.get_or_create(tl).inc();
+            }
+        };
+        match (&self.metrics.evictor, &self.open_tl) {
+            (Some(e), Some(open_tl)) => e.connection_closed(open_tl, tl, write),
+            _ => write(),
         }
 
         // Unconditionally write out an access log
@@ -1009,7 +1014,7 @@ mod tests {
         m.sent_bytes.get_or_create(&tl).inc();
         let e = m.evictor().unwrap();
         e.connection_opened(&tl);
-        e.connection_closed(&tl, &tl);
+        e.connection_closed(&tl, &tl, || {});
 
         // Freshly active: still exported.
         assert_eq!(m.evict_idle(Duration::from_secs(60)), Some(0));

@@ -101,30 +101,58 @@ impl Evictor {
 
     /// Records that a connection opened with `open` has closed. `closed` are the final labels,
     /// which can differ from the ones at open (for example, response flags); both are marked as
-    /// recently active.
-    pub fn connection_closed(&self, open: &CommonTrafficLabels, closed: &CommonTrafficLabels) {
-        self.closed_at(open, closed, Instant::now());
+    /// recently active. `write` updates the `closed` series, and runs while it is protected from
+    /// eviction.
+    pub fn connection_closed(
+        &self,
+        open: &CommonTrafficLabels,
+        closed: &CommonTrafficLabels,
+        write: impl FnOnce(),
+    ) {
+        self.closed_at(open, closed, Instant::now(), write);
     }
 
-    fn closed_at(&self, open: &CommonTrafficLabels, closed: &CommonTrafficLabels, now: Instant) {
+    fn closed_at(
+        &self,
+        open: &CommonTrafficLabels,
+        closed: &CommonTrafficLabels,
+        now: Instant,
+        write: impl FnOnce(),
+    ) {
+        let same = open == closed;
+        let mut write = Some(write);
+        // One lock at a time: `open` and `closed` may hash to shards another thread takes in the
+        // opposite order.
         self.with_state(open, |s| {
             s.active = s.active.saturating_sub(1);
             s.last_active = now;
+            if same && let Some(w) = write.take() {
+                w();
+            }
         });
-        if open != closed {
-            self.with_state(closed, |s| s.last_active = now);
+        if !same {
+            self.with_state(closed, |s| {
+                s.last_active = now;
+                if let Some(w) = write.take() {
+                    w();
+                }
+            });
         }
     }
 
     /// Marks `labels` as recently active without affecting its open connection count, for series
-    /// written outside a connection's open/close.
-    pub fn touch(&self, labels: &CommonTrafficLabels) {
-        self.with_state(labels, |s| s.last_active = Instant::now());
+    /// written outside a connection's open/close. `write` updates the series, and runs while it
+    /// is protected from eviction.
+    pub fn touch(&self, labels: &CommonTrafficLabels, write: impl FnOnce()) {
+        self.with_state(labels, |s| {
+            s.last_active = Instant::now();
+            write();
+        });
     }
 
-    /// Records that the on-demand DNS series `labels` is about to be written. Call before
-    /// creating the series, so a concurrent sweep cannot evict it in between.
-    pub fn on_demand_dns_used(&self, labels: &OnDemandDnsLabels) {
+    /// Records a use of the on-demand DNS series `labels`. `write` updates the series, and runs
+    /// while it is protected from eviction.
+    pub fn on_demand_dns_used(&self, labels: &OnDemandDnsLabels, write: impl FnOnce()) {
         let mut m = self.on_demand_dns.lock().expect("evictor mutex");
         match m.get_mut(labels) {
             Some(t) => *t = Instant::now(),
@@ -132,6 +160,7 @@ impl Evictor {
                 m.insert(labels.clone(), Instant::now());
             }
         }
+        write();
     }
 
     /// Calls `evict` for every on-demand DNS series unused for at least `ttl`, and stops tracking
@@ -224,7 +253,7 @@ mod tests {
         let e = Evictor::new(Duration::from_secs(60));
         let l = labels(RequestProtocol::tcp);
         e.connection_opened(&l);
-        e.connection_closed(&l, &l);
+        e.connection_closed(&l, &l, || {});
         let t0 = Instant::now();
 
         assert!(swept(&e, t0 + Duration::from_secs(30)).is_empty());
@@ -240,11 +269,11 @@ mod tests {
         let l = labels(RequestProtocol::tcp);
         let t0 = Instant::now();
         e.opened_at(&l, t0);
-        e.closed_at(&l, &l, t0);
+        e.closed_at(&l, &l, t0, || {});
         // New traffic arrives just before the first close would have expired.
         let t1 = t0 + Duration::from_secs(50);
         e.opened_at(&l, t1);
-        e.closed_at(&l, &l, t1);
+        e.closed_at(&l, &l, t1, || {});
         assert!(swept(&e, t0 + Duration::from_secs(70)).is_empty());
         assert_eq!(swept(&e, t1 + Duration::from_secs(60)), vec![l]);
     }
@@ -260,7 +289,7 @@ mod tests {
         // The connection closes with different final labels: both series are fresh again, and
         // are evicted once idle.
         let closed = labels(RequestProtocol::http);
-        e.connection_closed(&open, &closed);
+        e.connection_closed(&open, &closed, || {});
         assert!(swept(&e, Instant::now()).is_empty());
         assert_eq!(swept(&e, Instant::now() + Duration::from_secs(61)).len(), 2);
     }
