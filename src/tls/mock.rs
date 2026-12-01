@@ -40,6 +40,8 @@ pub const TEST_ROOT2_KEY: &[u8] = include_bytes!("ca-key2.pem");
 pub enum TestIdentity {
     Identity(Identity),
     Ip(IpAddr),
+    /// URI SANs in any format, such as a SPIRE agent ID.
+    Uris(Vec<String>),
 }
 
 impl Display for TestIdentity {
@@ -47,6 +49,7 @@ impl Display for TestIdentity {
         match self {
             TestIdentity::Identity(i) => std::fmt::Display::fmt(&i, f),
             TestIdentity::Ip(i) => std::fmt::Display::fmt(&i, f),
+            TestIdentity::Uris(u) => f.write_str(&u.join(",")),
         }
     }
 }
@@ -146,12 +149,18 @@ pub fn generate_test_certs_with_root(
         ExtendedKeyUsagePurpose::ServerAuth,
         ExtendedKeyUsagePurpose::ClientAuth,
     ];
-    p.subject_alt_names = vec![match id {
+    p.subject_alt_names = match id {
         TestIdentity::Identity(i) => {
-            SanType::URI(string::Ia5String::try_from(i.to_string()).unwrap())
+            vec![SanType::URI(
+                string::Ia5String::try_from(i.to_string()).unwrap(),
+            )]
         }
-        TestIdentity::Ip(i) => SanType::IpAddress(*i),
-    }];
+        TestIdentity::Ip(i) => vec![SanType::IpAddress(*i)],
+        TestIdentity::Uris(u) => u
+            .iter()
+            .map(|u| SanType::URI(string::Ia5String::try_from(u.clone()).unwrap()))
+            .collect(),
+    };
 
     let kp = KeyPair::from_pem(std::str::from_utf8(TEST_PKEY).unwrap()).unwrap();
     let ca_kp = KeyPair::from_pem(std::str::from_utf8(ca_key).unwrap()).unwrap();
