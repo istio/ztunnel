@@ -53,8 +53,15 @@ pub async fn run_with_drain<F, O>(
     // We will then allow connections up to `deadline` to terminate on their own.
     // After that, they will be forcefully terminated.
     let fut = make_future(sub_drain, force_shutdown).in_current_span();
+    let mut connection_drain = drain.connection_drain();
+    let forward_connection_drain = async {
+        connection_drain.wait().await;
+        sub_drain_signal.drain_connections();
+        std::future::pending::<()>().await
+    };
     tokio::select! {
         _res = fut => {}
+        _ = forward_connection_drain => {}
         res = drain.wait_for_drain() => {
             if res.mode() == DrainMode::Graceful {
                 debug!(component, "drain started, waiting {:?} for any connections to complete", deadline);
@@ -83,7 +90,7 @@ mod internal {
     /// The `Signal` is used to start a drain, and the `Watch` will be notified
     /// when a drain is signaled.
     pub fn channel() -> (Signal, Watch) {
-        let (signal_tx, signal_rx) = watch::channel(None);
+        let (signal_tx, signal_rx) = watch::channel(State::Running);
         let (drained_tx, drained_rx) = mpsc::channel(1);
 
         let signal = Signal {
@@ -105,10 +112,27 @@ mod internal {
         Graceful,
     }
 
+    /// Only moves forward: a drain overrides a connection drain.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum State {
+        Running,
+        /// Connections send a GOAWAY, but nothing shuts down.
+        ConnectionsDraining,
+        Draining(DrainMode),
+    }
+
+    impl State {
+        /// Only a connection drain: once a full drain starts, `wait_for_drain` covers connections,
+        /// and a ztunnel shutdown is not a workload drain.
+        fn is_connection_drain(&self) -> bool {
+            *self == State::ConnectionsDraining
+        }
+    }
+
     /// Send a drain command to all watchers.
     pub struct Signal {
         drained_rx: mpsc::Receiver<Never>,
-        signal_tx: watch::Sender<Option<DrainMode>>,
+        signal_tx: watch::Sender<State>,
     }
 
     /// Watch for a drain command.
@@ -118,7 +142,24 @@ mod internal {
     #[derive(Clone)]
     pub struct Watch {
         drained_tx: mpsc::Sender<Never>,
-        signal_rx: watch::Receiver<Option<DrainMode>>,
+        signal_rx: watch::Receiver<State>,
+    }
+
+    /// Fires on a connection drain only, not on a full drain.
+    #[derive(Clone, Debug)]
+    pub struct ConnectionDrainWatch(watch::Receiver<State>);
+
+    impl ConnectionDrainWatch {
+        pub fn signaled(&self) -> bool {
+            self.0.borrow().is_connection_drain()
+        }
+
+        /// Never resolves if the signal is dropped or a full drain starts first.
+        pub async fn wait(&mut self) {
+            if self.0.wait_for(State::is_connection_drain).await.is_err() {
+                std::future::pending().await
+            }
+        }
     }
 
     #[must_use = "ReleaseShutdown should be dropped explicitly to release the runtime"]
@@ -138,12 +179,28 @@ mod internal {
             self.signal_tx.closed().await;
         }
 
+        /// No-op once a drain has started.
+        pub fn drain_connections(&self) {
+            self.signal_tx.send_if_modified(|state| {
+                let running = *state == State::Running;
+                if running {
+                    *state = State::ConnectionsDraining;
+                }
+                running
+            });
+        }
+
+        #[cfg(test)]
+        pub fn connections_draining(&self) -> bool {
+            self.signal_tx.borrow().is_connection_drain()
+        }
+
         /// Asynchronously signals all watchers to begin draining gracefully and waits for all
         /// handles to be dropped.
         pub async fn start_drain_and_wait(mut self, mode: DrainMode) {
             // Update the state of the signal watch so that all watchers are observe
             // the change.
-            let _ = self.signal_tx.send(Some(mode));
+            let _ = self.signal_tx.send(State::Draining(mode));
 
             // Wait for all watchers to release their drain handle.
             match self.drained_rx.recv().await {
@@ -162,15 +219,23 @@ mod internal {
             // the channel's state is updated.
             let mode = self
                 .signal_rx
-                .wait_for(Option::is_some)
+                .wait_for(|state| matches!(state, State::Draining(_)))
                 .await
-                .map(|mode| mode.expect("already asserted it is_some"))
+                .map(|state| match *state {
+                    State::Draining(mode) => mode,
+                    _ => unreachable!("already asserted it is Draining"),
+                })
                 // If we got an error, then the signal was dropped entirely. Presumably this means a graceful shutdown is not required.
                 .unwrap_or(DrainMode::Immediate);
 
             // Return a handle that holds the drain channel, so that the signal task
             // is only notified when all handles have been dropped.
             ReleaseShutdown(self.drained_tx, mode)
+        }
+
+        /// Unlike `self`, does not hold up a drain.
+        pub fn connection_drain(&self) -> ConnectionDrainWatch {
+            ConnectionDrainWatch(self.signal_rx.clone())
         }
     }
 
@@ -190,5 +255,75 @@ mod internal {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("ReleaseShutdown").finish_non_exhaustive()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn connection_drain_reaches_watchers_created_after_it() {
+        let (trigger, watcher) = new();
+        let mut before = watcher.connection_drain();
+        assert!(!before.signaled());
+
+        trigger.drain_connections();
+        before.wait().await;
+        let mut later = watcher.clone().connection_drain();
+        assert!(later.signaled());
+        later.wait().await;
+    }
+
+    #[tokio::test]
+    async fn connection_drain_does_not_drain() {
+        let (trigger, watcher) = new();
+        trigger.drain_connections();
+        assert!(watcher.clone().wait_for_drain().now_or_never().is_none());
+
+        let drained = tokio::spawn(trigger.start_drain_and_wait(DrainMode::Graceful));
+        let release = watcher.wait_for_drain().await;
+        assert_eq!(release.mode(), DrainMode::Graceful);
+        assert!(!drained.is_finished());
+        drop(release);
+        drained.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn drain_is_not_a_connection_drain() {
+        let (trigger, watcher) = new();
+        let mut connection_drain = watcher.connection_drain();
+        trigger.drain_connections();
+        assert!(connection_drain.signaled());
+        let drained = tokio::spawn(trigger.start_drain_and_wait(DrainMode::Graceful));
+        let release = watcher.clone().wait_for_drain().await;
+        assert!(!connection_drain.signaled());
+        assert!(connection_drain.wait().now_or_never().is_none());
+        drop(release);
+        drop(watcher);
+        drained.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_with_drain_forwards_connection_drain() {
+        let (trigger, watcher) = new();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let run = tokio::spawn(run_with_drain(
+            "test".to_string(),
+            watcher,
+            Duration::from_secs(1),
+            async move |sub_drain: DrainWatcher, _force_shutdown| {
+                sub_drain.connection_drain().wait().await;
+                let _ = seen_tx.send(());
+                std::future::pending::<()>().await
+            },
+        ));
+        trigger.drain_connections();
+        seen_rx.await.unwrap();
+        assert!(!run.is_finished());
+
+        trigger.start_drain_and_wait(DrainMode::Graceful).await;
+        run.await.unwrap();
     }
 }
