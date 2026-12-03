@@ -30,6 +30,7 @@ use hyper::Uri;
 use hyper::http::uri::InvalidUri;
 
 use crate::strng::Strng;
+use crate::tls::csr::EccCurve;
 use crate::{identity, state};
 #[cfg(any(test, feature = "testing"))]
 use {crate::test_helpers::MpscAckReceiver, crate::xds::LocalConfig, tokio::sync::Mutex};
@@ -57,6 +58,7 @@ const XDS_ADDRESS: &str = "XDS_ADDRESS";
 const PREFERED_SERVICE_NAMESPACE: &str = "PREFERED_SERVICE_NAMESPACE";
 const CA_ADDRESS: &str = "CA_ADDRESS";
 const SECRET_TTL: &str = "SECRET_TTL";
+const ECC_CURVE: &str = "ECC_CURVE";
 const FAKE_CA: &str = "FAKE_CA";
 const ZTUNNEL_WORKER_THREADS: &str = "ZTUNNEL_WORKER_THREADS";
 const ZTUNNEL_CPU_LIMIT: &str = "ZTUNNEL_CPU_LIMIT";
@@ -285,6 +287,8 @@ pub struct Config {
 
     /// TTL for CSR requests
     pub secret_ttl: Duration,
+    /// Elliptic curve for workload keys and CSR signatures.
+    pub ecc_curve: EccCurve,
     /// YAML config for local XDS workloads
     #[serde(skip_serializing)]
     pub local_xds_config: Option<ConfigSource>,
@@ -891,6 +895,7 @@ pub fn construct_config(pc: ProxyConfig) -> Result<Config, Error> {
         alt_ca_hostname: parse(ALT_CA_HOSTNAME)?,
 
         secret_ttl: parse_duration_default(SECRET_TTL, DEFAULT_TTL)?,
+        ecc_curve: parse::<EccCurve>(ECC_CURVE)?.unwrap_or_default(),
         local_xds_config,
         xds_on_demand: parse_default(XDS_ON_DEMAND, false)?,
         proxy_metadata: pc.proxy_metadata,

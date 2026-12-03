@@ -26,6 +26,7 @@ use crate::config::RootCert;
 use crate::identity::Error;
 use crate::identity::auth::AuthSource;
 use crate::identity::manager::{CacheKey, Identity};
+use crate::tls::csr::EccCurve;
 use crate::tls::{self, RootCertManager, TlsGrpcChannel, control_plane_client_config};
 use crate::xds::istio::ca::IstioCertificateRequest;
 use crate::xds::istio::ca::istio_certificate_service_client::IstioCertificateServiceClient;
@@ -42,10 +43,12 @@ pub struct CaClient {
     root_cert_manager: Option<Arc<RootCertManager>>,
     pub enable_impersonated_identity: bool,
     pub secret_ttl: i64,
+    ecc_curve: EccCurve,
     ca_headers: Vec<(AsciiMetadataKey, AsciiMetadataValue)>,
 }
 
 impl CaClient {
+    #[allow(clippy::too_many_arguments)]
     pub async fn new(
         address: String,
         alt_hostname: Option<String>,
@@ -53,6 +56,7 @@ impl CaClient {
         auth: AuthSource,
         enable_impersonated_identity: bool,
         secret_ttl: i64,
+        ecc_curve: EccCurve,
         ca_headers: Vec<(AsciiMetadataKey, AsciiMetadataValue)>,
     ) -> Result<CaClient, Error> {
         //Build initial TLS ClientConfig from the current root cert
@@ -75,6 +79,7 @@ impl CaClient {
             root_cert_manager,
             enable_impersonated_identity,
             secret_ttl,
+            ecc_curve,
             ca_headers,
         })
     }
@@ -139,7 +144,7 @@ impl CaClient {
         let cs = tls::csr::CsrOptions {
             san: id.to_string(),
         }
-        .generate()?;
+        .generate_for(self.ecc_curve)?;
         let csr = cs.csr;
         let private_key = cs.private_key;
 
