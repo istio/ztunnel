@@ -53,6 +53,67 @@ pub struct Metrics {
     pub crl_policy_rejections: Family<CrlLabels, Counter>,
 
     pub crl_untracked_connections: Family<CrlLabels, Counter>,
+
+    pub drained_connections: Counter,
+    pub draining_responses: Family<DrainingResponseLabels, Counter>,
+    pub draining_endpoint_marks: Family<DrainMarkLabels, Counter>,
+    pub draining_endpoint_selections: Counter,
+    pub drain_retries: Family<DrainRetryLabels, Counter>,
+}
+
+/// What told a client ztunnel that a workload is draining.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
+pub enum DrainSignal {
+    /// A remote GOAWAY on a pooled connection, seen at checkout.
+    goaway,
+    response_header,
+}
+
+impl DrainSignal {
+    pub fn describe(self) -> &'static str {
+        match self {
+            DrainSignal::goaway => "pooled connection got a GOAWAY",
+            DrainSignal::response_header => "CONNECT response says draining",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
+pub enum DrainMarkResult {
+    added,
+    extended,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct DrainMarkLabels {
+    pub signal: DrainSignal,
+    pub result: DrainMarkResult,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
+pub enum DrainRetryReason {
+    /// The peer's GOAWAY refused the stream before it was processed.
+    goaway,
+    /// The peer answered with a 5xx carrying the draining header.
+    draining_response,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct DrainRetryLabels {
+    pub reason: DrainRetryReason,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
+pub enum DrainingResponseResult {
+    /// 200: the stream reached the app.
+    served,
+    /// An error status: the stream did not reach the app.
+    refused,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct DrainingResponseLabels {
+    pub result: DrainingResponseResult,
 }
 
 #[derive(Clone, Copy, Default, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
@@ -419,6 +480,37 @@ impl Metrics {
             crl_untracked_connections.clone(),
         );
 
+        let drained_connections = Counter::default();
+        registry.register(
+            "hbone_drained_connections",
+            "The total number of inbound HBONE connections sent a GOAWAY because their workload is draining (unstable)",
+            drained_connections.clone(),
+        );
+        let draining_responses = Family::default();
+        registry.register(
+            "hbone_draining_responses",
+            "The total number of inbound CONNECT responses sent with the draining header (unstable)",
+            draining_responses.clone(),
+        );
+        let draining_endpoint_marks = Family::default();
+        registry.register(
+            "hbone_draining_endpoint_marks",
+            "The total number of times an upstream workload was marked draining and deprioritized (unstable)",
+            draining_endpoint_marks.clone(),
+        );
+        let draining_endpoint_selections = Counter::default();
+        registry.register(
+            "hbone_draining_endpoint_selections",
+            "The total number of connection attempts sent to a workload marked draining, because no other endpoint could serve them (unstable)",
+            draining_endpoint_selections.clone(),
+        );
+        let drain_retries = Family::default();
+        registry.register(
+            "hbone_drain_retries",
+            "The total number of CONNECTs a draining upstream refused that were retried elsewhere without counting against the retry limit (unstable)",
+            drain_retries.clone(),
+        );
+
         Self {
             connection_opens,
             connection_close,
@@ -430,7 +522,23 @@ impl Metrics {
             open_sockets,
             crl_policy_rejections,
             crl_untracked_connections,
+            drained_connections,
+            draining_responses,
+            draining_endpoint_marks,
+            draining_endpoint_selections,
+            drain_retries,
         }
+    }
+
+    pub fn record_draining_response(&self, status: http::StatusCode) {
+        let result = if status.is_success() {
+            DrainingResponseResult::served
+        } else {
+            DrainingResponseResult::refused
+        };
+        self.draining_responses
+            .get_or_create(&DrainingResponseLabels { result })
+            .inc();
     }
 
     pub fn record_socket_open(&self, labels: &SocketLabels) {

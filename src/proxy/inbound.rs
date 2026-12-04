@@ -35,8 +35,8 @@ use crate::drain::DrainWatcher;
 use crate::proxy::h2::server::{H2Request, RequestParts};
 use crate::proxy::metrics::{ConnectionOpen, Reporter};
 use crate::proxy::{
-    BAGGAGE_HEADER, ProxyInputs, TRACEPARENT_HEADER, TraceParent, X_FORWARDED_NETWORK_HEADER,
-    metrics,
+    BAGGAGE_HEADER, DRAINING_HEADER, ProxyInputs, TRACEPARENT_HEADER, TraceParent,
+    X_FORWARDED_NETWORK_HEADER, metrics,
 };
 use crate::rbac::Connection;
 use crate::socket::to_canonical;
@@ -151,6 +151,10 @@ impl Inbound {
                     let cfg = pi.cfg.clone();
                     // Enforce CRL revocation on this existing connection when a CRL is configured
                     let revocation = Box::pin(Self::build_revocation(&pi, ssl, src_identity)).await;
+                    // Set by a workload drain over ZDS only: a ztunnel shutdown does not mark its
+                    // responses draining.
+                    let connection_drain = drain.connection_drain();
+                    let drained_connections = pi.metrics.drained_connections.clone();
                     let request_handler = move |req| {
                         let id = Self::extract_traceparent(&req);
                         let peer = conn.src;
@@ -158,6 +162,7 @@ impl Inbound {
                             pi.clone(),
                             conn.clone(),
                             self.enable_orig_src,
+                            connection_drain.signaled(),
                             req,
                         )
                         .instrument(info_span!("inbound", %id, %peer));
@@ -170,6 +175,7 @@ impl Inbound {
                         cfg,
                         tls,
                         drain,
+                        drained_connections,
                         force_shutdown,
                         revocation,
                         request_handler,
@@ -237,6 +243,7 @@ impl Inbound {
         pi: Arc<ProxyInputs>,
         conn: Connection,
         enable_original_source: bool,
+        draining: bool,
         req: H2Request,
     ) {
         let src = conn.src;
@@ -254,9 +261,7 @@ impl Inbound {
                 // At this point in processing, we never built up full context to log a complete access log.
                 // Instead, just log a minimal error line.
                 metrics::log_early_deny(src, dst, Reporter::destination, e);
-                if let Err(err) =
-                    req.send_error(build_response(code, None, pi.cfg.enable_enhanced_baggage))
-                {
+                if let Err(err) = req.send_error(connect_response(&pi, code, None, draining)) {
                     tracing::warn!("failed to send HTTP response: {err}");
                 }
                 return;
@@ -330,9 +335,7 @@ impl Inbound {
             Ok(res) => res,
             Err(InboundFlagError(err, flag, code)) => {
                 ri.result_tracker.record_with_flag(Err(err), flag);
-                if let Err(err) =
-                    req.send_error(build_response(code, None, pi.cfg.enable_enhanced_baggage))
-                {
+                if let Err(err) = req.send_error(connect_response(&pi, code, None, draining)) {
                     tracing::warn!("failed to send HTTP response: {err}");
                 }
                 return;
@@ -349,10 +352,11 @@ impl Inbound {
         // See https://www.haproxy.org/download/1.8/doc/proxy-protocol.txt for more information about the
         // proxy protocol.
         let send = req
-            .send_response(build_response(
+            .send_response(connect_response(
+                &pi,
                 StatusCode::OK,
                 Some(ri.destination_workload.as_ref()),
-                pi.cfg.enable_enhanced_baggage,
+                draining,
             ))
             .and_then(|h2_stream| async {
                 if let Some(TunnelRequest {
@@ -779,13 +783,29 @@ pub fn parse_forwarded_host<T: RequestParts>(req: &T) -> Option<String> {
         .and_then(proxy::parse_forwarded_host)
 }
 
+fn connect_response(
+    pi: &ProxyInputs,
+    status: StatusCode,
+    local_wl: Option<&Workload>,
+    draining: bool,
+) -> Response<()> {
+    if draining {
+        pi.metrics.record_draining_response(status);
+    }
+    build_response(status, local_wl, pi.cfg.enable_enhanced_baggage, draining)
+}
+
 // Second argument is local workload and cluster name
 fn build_response(
     status: StatusCode,
     local_wl: Option<&Workload>,
     enable_response_baggage: bool,
+    draining: bool,
 ) -> Response<()> {
     let mut builder = Response::builder().status(status);
+    if draining {
+        builder = builder.header(DRAINING_HEADER, "true");
+    }
 
     if let Some(local_wl) = local_wl
         && enable_response_baggage
@@ -1162,6 +1182,7 @@ mod tests {
             StatusCode::OK,
             Some(&workload),
             config_enabled.enable_enhanced_baggage,
+            false,
         );
         assert!(response_enabled.headers().contains_key(BAGGAGE_HEADER));
 
@@ -1178,13 +1199,54 @@ mod tests {
             StatusCode::OK,
             Some(&workload),
             config_disabled.enable_enhanced_baggage,
+            false,
         );
         assert!(!response_disabled.headers().contains_key(BAGGAGE_HEADER));
 
         // Test with None workload (should not have baggage regardless of config)
-        let response_no_workload =
-            build_response(StatusCode::OK, None, config_enabled.enable_enhanced_baggage);
+        let response_no_workload = build_response(
+            StatusCode::OK,
+            None,
+            config_enabled.enable_enhanced_baggage,
+            false,
+        );
         assert!(!response_no_workload.headers().contains_key(BAGGAGE_HEADER));
+    }
+
+    #[test]
+    fn build_response_marks_draining() {
+        use super::build_response;
+        use crate::proxy::DRAINING_HEADER;
+        for status in [http::StatusCode::OK, http::StatusCode::SERVICE_UNAVAILABLE] {
+            assert!(
+                build_response(status, None, false, true)
+                    .headers()
+                    .contains_key(DRAINING_HEADER)
+            );
+            assert!(
+                !build_response(status, None, false, false)
+                    .headers()
+                    .contains_key(DRAINING_HEADER)
+            );
+        }
+    }
+
+    #[test]
+    fn draining_responses_are_counted() {
+        use crate::proxy::metrics::{DrainingResponseLabels, DrainingResponseResult};
+        let metrics =
+            crate::proxy::Metrics::new(&mut prometheus_client::registry::Registry::default());
+        let count = |result| {
+            metrics
+                .draining_responses
+                .get_or_create(&DrainingResponseLabels { result })
+                .get()
+        };
+        metrics.record_draining_response(http::StatusCode::OK);
+        metrics.record_draining_response(http::StatusCode::SERVICE_UNAVAILABLE);
+        metrics.record_draining_response(http::StatusCode::BAD_GATEWAY);
+        assert_eq!(count(DrainingResponseResult::served), 1);
+        assert_eq!(count(DrainingResponseResult::refused), 2);
     }
 
     #[test]

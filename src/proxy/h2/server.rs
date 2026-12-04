@@ -21,6 +21,7 @@ use bytes::Bytes;
 use futures_util::FutureExt;
 use http::Response;
 use http::request::Parts;
+use prometheus_client::metrics::counter::Counter;
 use std::fmt::Debug;
 use std::future::Future;
 use std::sync::Arc;
@@ -106,15 +107,17 @@ impl RequestParts for Parts {
     }
 }
 
-pub async fn serve_connection<F, Fut>(
+pub async fn serve_connection<S, F, Fut>(
     cfg: Arc<config::Config>,
-    s: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    s: S,
     drain: DrainWatcher,
+    drained_connections: Counter,
     mut force_shutdown: watch::Receiver<()>,
     mut revocation: Option<RevocationHandle>,
     handler: F,
 ) -> Result<(), Error>
 where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     F: Fn(H2Request) -> Fut,
     Fut: Future<Output = ()> + Send + 'static,
 {
@@ -151,31 +154,21 @@ where
     // than the GOAWAY, which they would otherwise read as a clean close.
     let teardown = TeardownCause::default();
     let handler = |req| handler(req).map(|_| ());
+    let mut connection_drain = drain.connection_drain();
+    // A connection opened after the drain started is not sent a GOAWAY.
+    let mut goaway_sent = connection_drain.signaled();
     loop {
         let drain = drain.clone();
         tokio::select! {
-            request = conn.accept() => {
-                let Some(request) = request else {
-                    // done!
-                    // Signal to the ping_pong it should also stop.
-                    dropped.store(true, Ordering::Relaxed);
-                    return Ok(());
-                };
-                let (request, send) = request.inspect_err(|e| {
-                    if let Some(reason) = Teardown::from_transport(e) {
-                        teardown.set(reason);
-                    }
-                })?;
-                let (request, recv) = request.into_parts();
-                let req = H2Request {
-                    request,
-                    recv,
-                    send,
-                    teardown: teardown.clone(),
-                };
-                let handle = handler(req);
-                // Serve the stream in a new task
-                tokio::task::spawn(handle.in_current_span());
+            // Polled in order: drain first, so a stream ready alongside an already pending drain
+            // still gets GOAWAY, and accept last, so a stream of requests cannot starve the other
+            // branches.
+            biased;
+            _ = connection_drain.wait(), if !goaway_sent => {
+                debug!("connection drain requested, sending GOAWAY");
+                conn.graceful_shutdown();
+                drained_connections.inc();
+                goaway_sent = true;
             }
             reason = &mut ping_drop_rx => {
                 // Ideally this would be a warning/error message. However, due to an issue during shutdown,
@@ -205,6 +198,29 @@ where
                     break;
                 }
             }
+            request = conn.accept() => {
+                let Some(request) = request else {
+                    // done!
+                    // Signal to the ping_pong it should also stop.
+                    dropped.store(true, Ordering::Relaxed);
+                    return Ok(());
+                };
+                let (request, send) = request.inspect_err(|e| {
+                    if let Some(reason) = Teardown::from_transport(e) {
+                        teardown.set(reason);
+                    }
+                })?;
+                let (request, recv) = request.into_parts();
+                let req = H2Request {
+                    request,
+                    recv,
+                    send,
+                    teardown: teardown.clone(),
+                };
+                let handle = handler(req);
+                // Serve the stream in a new task
+                tokio::task::spawn(handle.in_current_span());
+            }
         }
     }
     // Signal to the ping_pong it should also stop.
@@ -231,7 +247,11 @@ where
 mod tests {
     use super::*;
     use crate::drain;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{DuplexStream, ReadBuf};
 
     const DATA: u8 = 0x0;
     const HEADERS: u8 = 0x1;
@@ -279,6 +299,7 @@ mod tests {
             Arc::new(crate::test_helpers::test_config()),
             server_io,
             drain,
+            Counter::default(),
             force_rx,
             None,
             move |req: H2Request| {
@@ -324,6 +345,7 @@ mod tests {
             cfg,
             server,
             drain,
+            Counter::default(),
             force_rx,
             None,
             move |req: H2Request| {
@@ -366,5 +388,243 @@ mod tests {
             Err(h2::Reason::FLOW_CONTROL_ERROR.into()),
             "server did not send GOAWAY (FLOW CONTROL ERROR)",
         );
+    }
+
+    /// Delays client reads so a stream can be opened before the GOAWAY is seen.
+    #[derive(Clone, Default)]
+    struct ReadGate(Arc<std::sync::Mutex<(bool, Option<Waker>)>>);
+
+    impl ReadGate {
+        fn close(&self) {
+            self.0.lock().unwrap().0 = true;
+        }
+
+        fn open(&self) {
+            let mut gate = self.0.lock().unwrap();
+            gate.0 = false;
+            if let Some(waker) = gate.1.take() {
+                waker.wake();
+            }
+        }
+    }
+
+    struct GatedIo {
+        io: DuplexStream,
+        gate: ReadGate,
+    }
+
+    impl AsyncRead for GatedIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            {
+                let mut gate = self.gate.0.lock().unwrap();
+                if gate.0 {
+                    gate.1 = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+            }
+            Pin::new(&mut self.io).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for GatedIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.io).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_shutdown(cx)
+        }
+    }
+
+    async fn echo(mut req: H2Request) {
+        let mut send = req.send.send_response(Response::new(()), false).unwrap();
+        while let Some(Ok(data)) = req.recv.data().await {
+            let _ = req.recv.flow_control().release_capacity(data.len());
+            send.send_data(data, false).unwrap();
+        }
+        let _ = send.send_data(Bytes::new(), true);
+    }
+
+    fn connect_req() -> http::Request<()> {
+        http::Request::builder()
+            .uri("127.0.0.1:8080")
+            .method(http::Method::CONNECT)
+            .version(http::Version::HTTP_2)
+            .body(())
+            .unwrap()
+    }
+
+    struct Conn {
+        client: h2::client::SendRequest<Bytes>,
+        gate: ReadGate,
+        server: tokio::task::JoinHandle<Result<(), Error>>,
+        drained: Counter,
+    }
+
+    async fn connect(drain: DrainWatcher) -> Conn {
+        let (client_io, server_io) = tokio::io::duplex(1 << 16);
+        let (force_tx, force_shutdown) = watch::channel(());
+        let drained = Counter::default();
+        let server = tokio::spawn(serve_connection(
+            Arc::new(crate::test_helpers::test_config()),
+            server_io,
+            drain,
+            drained.clone(),
+            force_shutdown,
+            None,
+            echo,
+        ));
+        // Keep force shutdown from firing just because the sender went away.
+        std::mem::forget(force_tx);
+        let gate = ReadGate::default();
+        let (client, conn) = h2::client::handshake(GatedIo {
+            io: client_io,
+            gate: gate.clone(),
+        })
+        .await
+        .unwrap();
+        tokio::spawn(conn);
+        Conn {
+            client,
+            gate,
+            server,
+            drained,
+        }
+    }
+
+    async fn open_stream(
+        client: &mut h2::client::SendRequest<Bytes>,
+    ) -> (h2::SendStream<Bytes>, h2::RecvStream) {
+        let (resp, send) = client
+            .clone()
+            .ready()
+            .await
+            .unwrap()
+            .send_request(connect_req(), false)
+            .unwrap();
+        let resp = resp.await.unwrap();
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        (send, resp.into_body())
+    }
+
+    async fn assert_echoes(
+        send: &mut h2::SendStream<Bytes>,
+        recv: &mut h2::RecvStream,
+        msg: &'static str,
+    ) {
+        send.send_data(Bytes::from_static(msg.as_bytes()), false)
+            .unwrap();
+        let data = recv.data().await.unwrap().unwrap();
+        let _ = recv.flow_control().release_capacity(data.len());
+        assert_eq!(data, msg.as_bytes());
+    }
+
+    /// With the clock paused, returns once all tasks are idle.
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connection_drain_sends_goaway_and_serves_streams_opened_before_it() {
+        let (drain_trigger, drain) = crate::drain::new();
+        let mut conn = connect(drain).await;
+        let (mut send, mut recv) = open_stream(&mut conn.client).await;
+        assert_echoes(&mut send, &mut recv, "before").await;
+
+        conn.gate.close();
+        drain_trigger.drain_connections();
+        settle().await;
+        let (raced, mut raced_send) = conn
+            .client
+            .clone()
+            .ready()
+            .await
+            .unwrap()
+            .send_request(connect_req(), false)
+            .unwrap();
+        settle().await;
+        conn.gate.open();
+
+        let raced = raced.await.unwrap();
+        assert_eq!(raced.status(), http::StatusCode::OK);
+        assert_eq!(conn.drained.get(), 1);
+        let mut raced_recv = raced.into_body();
+        assert_echoes(&mut raced_send, &mut raced_recv, "raced").await;
+        raced_send.send_data(Bytes::new(), true).unwrap();
+        while raced_recv.data().await.is_some() {}
+        assert!(conn.client.clone().ready().await.is_err());
+
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_echoes(&mut send, &mut recv, "after").await;
+        assert!(!conn.server.is_finished());
+
+        send.send_data(Bytes::new(), true).unwrap();
+        while recv.data().await.is_some() {}
+        conn.server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connection_drain_skips_connections_opened_after_it() {
+        let (drain_trigger, drain) = crate::drain::new();
+        drain_trigger.drain_connections();
+
+        let mut conn = connect(drain).await;
+        let (mut send, mut recv) = open_stream(&mut conn.client).await;
+        assert_echoes(&mut send, &mut recv, "after drain").await;
+        settle().await;
+        let (mut send2, mut recv2) = open_stream(&mut conn.client).await;
+        assert_echoes(&mut send2, &mut recv2, "second").await;
+        assert!(!conn.server.is_finished());
+        assert_eq!(conn.drained.get(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn global_drain_is_not_counted_as_a_workload_drain() {
+        let (drain_trigger, drain) = crate::drain::new();
+        let mut conn = connect(drain).await;
+        let (mut send, mut recv) = open_stream(&mut conn.client).await;
+
+        let drained =
+            tokio::spawn(drain_trigger.start_drain_and_wait(crate::drain::DrainMode::Graceful));
+        settle().await;
+        assert!(conn.client.clone().ready().await.is_err());
+        send.send_data(Bytes::new(), true).unwrap();
+        while recv.data().await.is_some() {}
+        conn.server.await.unwrap().unwrap();
+        drained.await.unwrap();
+        assert_eq!(conn.drained.get(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn global_drain_after_connection_drain_completes() {
+        let (drain_trigger, drain) = crate::drain::new();
+        let mut conn = connect(drain).await;
+        let (mut send, mut recv) = open_stream(&mut conn.client).await;
+        drain_trigger.drain_connections();
+        settle().await;
+
+        let drained =
+            tokio::spawn(drain_trigger.start_drain_and_wait(crate::drain::DrainMode::Graceful));
+        settle().await;
+        assert!(!drained.is_finished());
+        send.send_data(Bytes::new(), true).unwrap();
+        while recv.data().await.is_some() {}
+        conn.server.await.unwrap().unwrap();
+        drained.await.unwrap();
     }
 }
