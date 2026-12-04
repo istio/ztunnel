@@ -179,10 +179,21 @@ impl OutboundConnector {
     }
 }
 
+/// Which server certificates `client_config` accepts.
+#[derive(Debug)]
+pub enum ServerIdentityMatch {
+    /// Any one of these Istio identities.
+    OneOf(Vec<Identity>),
+    /// A SPIFFE ID of any format, or any ID under its path: `spiffe://td/a` matches
+    /// `spiffe://td/a/b`, but not `spiffe://td/ab`. A SPIFFE ID with no path, such as
+    /// `spiffe://td`, matches no ID.
+    SpiffeIdPrefix(spiffe::SpiffeId),
+}
+
 #[derive(Debug)]
 pub struct IdentityVerifier {
     pub(super) roots: Arc<RootCertStore>,
-    pub(super) identity: Vec<Identity>,
+    pub(super) identity: ServerIdentityMatch,
     pub(super) crl_manager: Option<Arc<crate::tls::crl::CrlManager>>,
 }
 
@@ -233,27 +244,69 @@ impl IdentityVerifier {
         let (_, c) = X509Certificate::from_der(server_cert).map_err(|_e| {
             rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
         })?;
+        let want = match &self.identity {
+            ServerIdentityMatch::OneOf(want) => want,
+            ServerIdentityMatch::SpiffeIdPrefix(want) => return verify_spiffe_id(&c, want),
+        };
         let id = tls::certificate::identities(&c).map_err(|_e| {
             rustls::Error::InvalidCertificate(
                 rustls::CertificateError::ApplicationVerificationFailure,
             )
         })?;
-        trace!(
-            "verifying server identities {id:?} against {:?}",
-            self.identity
-        );
+        trace!("verifying server identities {id:?} against {want:?}");
         for ident in id.iter() {
-            if let Some(_i) = self.identity.iter().find(|id| id == &ident) {
+            if let Some(_i) = want.iter().find(|id| id == &ident) {
                 return Ok(());
             }
         }
-        debug!("identity mismatch {id:?} != {:?}", self.identity);
+        debug!("identity mismatch {id:?} != {want:?}");
         Err(rustls::Error::InvalidCertificate(
             rustls::CertificateError::Other(rustls::OtherError(Arc::new(DebugAsDisplay(
-                TlsError::SanError(self.identity.clone(), id),
+                TlsError::SanError(want.clone(), id),
             )))),
         ))
     }
+}
+
+fn verify_spiffe_id(
+    cert: &x509_parser::certificate::X509Certificate<'_>,
+    prefix: &spiffe::SpiffeId,
+) -> Result<(), rustls::Error> {
+    use x509_parser::prelude::*;
+    let got: Vec<String> = cert
+        .subject_alternative_name()
+        .map_err(|_e| {
+            rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            )
+        })?
+        .iter()
+        .flat_map(|san| san.value.general_names.iter())
+        .filter_map(|n| match n {
+            GeneralName::URI(uri) => Some(uri.to_string()),
+            _ => None,
+        })
+        .collect();
+    let under_prefix = |id: spiffe::SpiffeId| {
+        !prefix.path().is_empty()
+            && id.trust_domain() == prefix.trust_domain()
+            && id
+                .path()
+                .strip_prefix(prefix.path())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    // An X.509 SVID has exactly one URI SAN (X509-SVID, section 2), and it must be a valid
+    // SPIFFE ID. An invalid ID, such as `spiffe://td/a/../b`, must not match `spiffe://td/a`.
+    if got.len() == 1 && spiffe::SpiffeId::new(&got[0]).is_ok_and(under_prefix) {
+        return Ok(());
+    }
+    let expected = format!("{prefix} or an ID under it");
+    debug!("SPIFFE ID mismatch {got:?} != {expected}");
+    Err(rustls::Error::InvalidCertificate(
+        rustls::CertificateError::Other(rustls::OtherError(Arc::new(DebugAsDisplay(
+            TlsError::SpiffeIdError(expected, got),
+        )))),
+    ))
 }
 
 /// DebugAsDisplay is a shim to make an object implement Debug with its Display format

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::identity::Identity;
-use crate::tls::{Error, IdentityVerifier, OutboundConnector};
+use crate::tls::{Error, IdentityVerifier, OutboundConnector, ServerIdentityMatch};
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use itertools::Itertools;
@@ -405,7 +405,7 @@ impl WorkloadCertificate {
 
     pub fn client_config(
         &self,
-        identity: Vec<Identity>,
+        identity: ServerIdentityMatch,
         crl_manager: Option<Arc<crate::tls::crl::CrlManager>>,
     ) -> Result<ClientConfig, rustls::Error> {
         let roots = self.root_store.clone();
@@ -434,7 +434,7 @@ impl WorkloadCertificate {
         identity: Vec<Identity>,
         crl_manager: Option<Arc<crate::tls::crl::CrlManager>>,
     ) -> Result<OutboundConnector, Error> {
-        let cc = self.client_config(identity, crl_manager)?;
+        let cc = self.client_config(ServerIdentityMatch::OneOf(identity), crl_manager)?;
         Ok(OutboundConnector {
             client_config: Arc::new(cc),
         })
@@ -501,7 +501,10 @@ mod test {
         TEST_ROOT, TEST_ROOT_KEY, TEST_ROOT2, TEST_ROOT2_KEY, TestIdentity, crl_pem_revoking_cert,
         generate_intermediate_ca,
     };
-    use crate::tls::{Error, WorkloadCertificate, io_error_is_cert_revoked};
+    use crate::tls::{
+        Error, OutboundConnector, ServerIdentityMatch, WorkloadCertificate,
+        io_error_is_cert_revoked,
+    };
 
     use std::io::Write;
     use std::str::FromStr;
@@ -665,7 +668,9 @@ mod test {
         let cert2 = WorkloadCertificate::from_der(&key, &chain, &bundle).unwrap();
         assert_eq!(cert2.roots.len(), 2);
         let id = Identity::from_str("spiffe://td/ns/n/sa/a").unwrap();
-        handshake(&cert1, &cert2, id).await;
+        handshake(&cert1, &cert2, ServerIdentityMatch::OneOf(vec![id]))
+            .await
+            .unwrap();
     }
 
     /// Outbound client must abort TLS when the peer's leaf cert appears in the loaded CRL (i.e. is revoked).
@@ -829,14 +834,19 @@ mod test {
         (key, chain, bundle)
     }
 
-    async fn handshake(server: &WorkloadCertificate, client: &WorkloadCertificate, id: Identity) {
+    async fn handshake(
+        server: &WorkloadCertificate,
+        client: &WorkloadCertificate,
+        id: ServerIdentityMatch,
+    ) -> std::io::Result<()> {
         let tls = TlsAcceptor::from(Arc::new(server.server_config(None).unwrap()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let stream = TcpStream::connect(addr).await.unwrap();
         let (accepted, _) = listener.accept().await.unwrap();
-        let connector = client.outbound_connector(vec![id], None).unwrap();
-        tokio::try_join!(tls.accept(accepted), connector.connect(stream)).unwrap();
+        let client_config = Arc::new(client.client_config(id, None).unwrap());
+        let connector = OutboundConnector { client_config };
+        tokio::try_join!(tls.accept(accepted), connector.connect(stream)).map(|_| ())
     }
 
     #[test]
@@ -895,7 +905,9 @@ mod test {
             Duration::ZERO,
             Duration::from_secs(60),
         );
-        handshake(&server, &client, id).await;
+        handshake(&server, &client, ServerIdentityMatch::OneOf(vec![id]))
+            .await
+            .unwrap();
     }
 
     #[test]
@@ -929,5 +941,69 @@ mod test {
         bad_bundle[at + sha256_rsa.len() - 1] = 0x0c; // sha384WithRSAEncryption
         let err = WorkloadCertificate::from_der(&key, &chain, &bad_bundle).unwrap_err();
         assert!(matches!(err, Error::InvalidRootCert(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn client_config_checks_spiffe_id() {
+        helpers::initialize_telemetry();
+        // A SPIRE agent ID, which does not parse as an Istio identity.
+        let agent = "spiffe://td/spire/agent/k8s_psat/c/node-uid";
+        let server = |uris: &[&str]| {
+            crate::tls::mock::generate_test_certs(
+                &TestIdentity::Uris(uris.iter().map(|u| u.to_string()).collect()),
+                Duration::ZERO,
+                Duration::from_secs(60),
+            )
+        };
+        let provider = server(&[agent]);
+        // An X.509 SVID must have exactly one URI SAN (X509-SVID, section 2).
+        let agent_first = server(&[agent, "spiffe://td/ns/n/sa/x"]);
+        let agent_last = server(&["spiffe://td/ns/n/sa/x", agent]);
+        // Not valid SPIFFE IDs (SPIFFE-ID, section 2.2), but they start with the prefix.
+        let dot_segment = server(&["spiffe://td/spire/agent/../workload"]);
+        let empty_segment = server(&["spiffe://td/spire/agent//workload"]);
+        // The same path in a different trust domain.
+        let other_trust_domain = server(&["spiffe://other/spire/agent/k8s_psat/c/node-uid"]);
+        let client = crate::tls::mock::generate_test_certs(
+            &TestIdentity::Identity(Identity::from_str("spiffe://td/ns/n/sa/a").unwrap()),
+            Duration::ZERO,
+            Duration::from_secs(60),
+        );
+        use ServerIdentityMatch::SpiffeIdPrefix;
+        let id = |s: &str| spiffe::SpiffeId::new(s).unwrap();
+        let prefix = || SpiffeIdPrefix(id("spiffe://td/spire/agent"));
+        for (i, (server, want, ok)) in [
+            (&provider, SpiffeIdPrefix(id(agent)), true),
+            (&provider, prefix(), true),
+            (&provider, SpiffeIdPrefix(id("spiffe://td")), false),
+            (
+                &provider,
+                SpiffeIdPrefix(id("spiffe://td/spire/agen")),
+                false,
+            ),
+            (
+                &provider,
+                SpiffeIdPrefix(id("spiffe://td/spire/agent/k8s_psat/other")),
+                false,
+            ),
+            (&agent_first, prefix(), false),
+            (&agent_last, prefix(), false),
+            (&dot_segment, prefix(), false),
+            (&empty_segment, prefix(), false),
+            (&other_trust_domain, prefix(), false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("case {i}, {want:?}");
+            let res = handshake(server, &client, want).await;
+            assert_eq!(res.is_ok(), ok, "{name}: {res:?}");
+            if let Err(e) = res {
+                assert!(
+                    e.to_string().contains("exactly one SPIFFE ID"),
+                    "{name}: {e}"
+                );
+            }
+        }
     }
 }

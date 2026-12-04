@@ -219,6 +219,12 @@ pub enum TlsError {
         display_list(.1)
     )]
     SanTrustDomainError(String, Vec<Identity>),
+    #[error(
+        "identity verification error: peer did not present exactly one SPIFFE ID matching ({}), got {}",
+        .0,
+        display_list(.1)
+    )]
+    SpiffeIdError(String, Vec<String>),
     #[error("ssl error: {0}")]
     SslError(#[from] Error),
 }
