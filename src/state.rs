@@ -324,16 +324,10 @@ impl ProxyState {
         resolution_mode: ServiceResolutionMode,
         deprioritized: &DeprioritizedEndpoints,
     ) -> Option<UpstreamDestination> {
-        if let Some(svc) = self.services.get_best_by_vip(
-            &network_addr(network.clone(), addr.ip()),
-            Some(&source_workload.namespace),
-        ) {
-            if let Some(lb) = &svc.load_balancer
-                && lb.mode == LoadBalancerMode::Passthrough
-            {
-                return Some(UpstreamDestination::OriginalDestination);
-            }
-            return self.find_upstream_from_service(
+        let target = network_addr(network, addr.ip());
+        let ns = Some(&source_workload.namespace);
+        if let Some(svc) = self.services.get_best_by_exact_vip(&target, ns) {
+            return self.upstream_from_service(
                 source_workload,
                 addr.port(),
                 resolution_mode,
@@ -341,13 +335,39 @@ impl ProxyState {
                 deprioritized,
             );
         }
-        if let Some(wl) = self
-            .workloads
-            .find_address(&network_addr(network, addr.ip()))
-        {
+        // A CIDR VIP covers a whole range, so it can also cover a workload address. `find_address`
+        // resolves such an address to the workload, so only consider the CIDR match once we know
+        // the address is not one of ours, or a ServiceEntry with a wide enough range would take
+        // over pod addressed traffic.
+        if let Some(wl) = self.workloads.find_address(&target) {
             return Some(UpstreamDestination::UpstreamParts(wl, addr.port(), None));
         }
+        if let Some(svc) = self.services.get_best_by_cidr_vip(&target, ns) {
+            return self.upstream_from_service(
+                source_workload,
+                addr.port(),
+                resolution_mode,
+                svc,
+                deprioritized,
+            );
+        }
         None
+    }
+
+    fn upstream_from_service(
+        &self,
+        source_workload: &Workload,
+        port: u16,
+        resolution_mode: ServiceResolutionMode,
+        svc: Arc<Service>,
+        deprioritized: &DeprioritizedEndpoints,
+    ) -> Option<UpstreamDestination> {
+        if let Some(lb) = &svc.load_balancer
+            && lb.mode == LoadBalancerMode::Passthrough
+        {
+            return Some(UpstreamDestination::OriginalDestination);
+        }
+        self.find_upstream_from_service(source_workload, port, resolution_mode, svc, deprioritized)
     }
 
     fn find_upstream_from_service(
@@ -1681,6 +1701,88 @@ mod tests {
         };
 
         assert_eq!(port, tc.expected_port());
+    }
+
+    #[test]
+    fn find_upstream_prefers_workload_over_cidr_vip() {
+        initialize_telemetry();
+        let dest = Workload {
+            uid: "cluster1//v1/Pod/default/dest".into(),
+            name: "dest".into(),
+            namespace: "default".into(),
+            workload_ips: vec![IpAddr::V4(Ipv4Addr::new(10, 244, 0, 5))],
+            ..test_helpers::test_default_workload()
+        };
+        let other = Workload {
+            uid: "cluster1//v1/Pod/other/endpoint".into(),
+            name: "endpoint".into(),
+            namespace: "other".into(),
+            workload_ips: vec![IpAddr::V4(Ipv4Addr::new(10, 244, 9, 9))],
+            ..test_helpers::test_default_workload()
+        };
+        let source = Workload {
+            uid: "cluster1//v1/Pod/default/source".into(),
+            name: "source".into(),
+            namespace: "default".into(),
+            workload_ips: vec![IpAddr::V4(Ipv4Addr::new(10, 244, 0, 1))],
+            ..test_helpers::test_default_workload()
+        };
+        // A ServiceEntry in another namespace whose address range covers the pod network.
+        let svc = Service {
+            name: "wide".into(),
+            hostname: "wide.internal".into(),
+            namespace: "other".into(),
+            vips: vec![],
+            cidr_vips: vec![crate::state::workload::network_cidr(
+                strng::EMPTY,
+                "10.244.0.0/16".parse().unwrap(),
+            )],
+            ports: HashMap::from([(8080, 8080)]),
+            endpoints: EndpointSet::from_list([Endpoint {
+                workload_uid: other.uid.clone(),
+                port: HashMap::new(),
+                status: HealthStatus::Healthy,
+            }]),
+            ..test_helpers::mock_default_service()
+        };
+
+        let mut state = ProxyState::new(None);
+        state.workloads.insert(dest.clone().into());
+        state.workloads.insert(other.into());
+        state.workloads.insert(source.clone().into());
+        state.services.insert(svc);
+
+        // The pod address resolves to the pod, as find_address already reports.
+        let us = state.find_upstream(
+            strng::EMPTY,
+            &source,
+            "10.244.0.5:8080".parse().unwrap(),
+            ServiceResolutionMode::Standard,
+            &Default::default(),
+        );
+        match us {
+            Some(UpstreamDestination::UpstreamParts(wl, port, svc)) => {
+                assert_eq!(wl.uid, dest.uid);
+                assert_eq!(port, 8080);
+                assert_eq!(svc, None);
+            }
+            other => panic!("expected the pod as upstream, got {other:?}"),
+        }
+
+        // An address in the range that is not a workload still resolves to the service.
+        let us = state.find_upstream(
+            strng::EMPTY,
+            &source,
+            "10.244.7.7:8080".parse().unwrap(),
+            ServiceResolutionMode::Standard,
+            &Default::default(),
+        );
+        match us {
+            Some(UpstreamDestination::UpstreamParts(_, _, Some(svc))) => {
+                assert_eq!(svc.hostname, "wide.internal");
+            }
+            other => panic!("expected the service as upstream, got {other:?}"),
+        }
     }
 
     fn create_workload(dest_uid: u8) -> Workload {
