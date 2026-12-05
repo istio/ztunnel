@@ -399,7 +399,8 @@ fn ignore_shutdown_errors(res: Result<(), io::Error>) -> Result<(), io::Error> {
         Err(e)
             if e.kind() == io::ErrorKind::NotConnected
                 || e.kind() == io::ErrorKind::BrokenPipe
-                || e.kind() == io::ErrorKind::UnexpectedEof =>
+                || e.kind() == io::ErrorKind::UnexpectedEof
+                || e.kind() == io::ErrorKind::ConnectionReset =>
         {
             trace!(err=%e, "failed to shutdown peer, they already shutdown");
             Ok(())
@@ -867,9 +868,11 @@ pub(crate) mod tests {
         fn resize(self: Pin<&mut Self>, _: usize) {}
     }
 
-    // A writer that resets on write if `reset_on_write`, and records whether it was shut down.
+    // A writer that resets on write if `reset_on_write` and on shutdown if `reset_on_shutdown`,
+    // and records whether it was shut down.
     struct RecordingWriter {
         reset_on_write: bool,
+        reset_on_shutdown: bool,
         shutdown: std::sync::Arc<AtomicBool>,
     }
     impl AsyncWriteBuf for RecordingWriter {
@@ -889,6 +892,9 @@ pub(crate) mod tests {
         }
         fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
             self.shutdown.store(true, Ordering::SeqCst);
+            if self.reset_on_shutdown {
+                return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+            }
             Poll::Ready(Ok(()))
         }
     }
@@ -909,6 +915,7 @@ pub(crate) mod tests {
             ReadOnce(Some(Bytes::from_static(b"request"))),
             RecordingWriter {
                 reset_on_write: false,
+                reset_on_shutdown: false,
                 shutdown: downstream_shutdown.clone(),
             },
         );
@@ -917,6 +924,7 @@ pub(crate) mod tests {
             ReadOnce(Some(Bytes::new())),
             RecordingWriter {
                 reset_on_write: true,
+                reset_on_shutdown: false,
                 shutdown: Default::default(),
             },
         );
@@ -924,5 +932,22 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(!downstream_shutdown.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn peer_reset_during_shutdown_is_not_an_error() {
+        let side = |reset_on_shutdown| {
+            Side(
+                ReadOnce(Some(Bytes::new())),
+                RecordingWriter {
+                    reset_on_write: false,
+                    reset_on_shutdown,
+                    shutdown: Default::default(),
+                },
+            )
+        };
+        copy_bidirectional(side(true), side(false), &connection_result())
+            .await
+            .unwrap();
     }
 }
