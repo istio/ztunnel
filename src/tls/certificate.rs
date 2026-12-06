@@ -86,26 +86,39 @@ pub fn identities(cert: X509Certificate) -> Result<Vec<Identity>, Error> {
         .subject_alternative_name()?
         .map(|x| &x.value.general_names);
 
-    if let Some(names) = names {
-        return Ok(names
-            .iter()
-            .filter_map(|n| {
-                let id = match n {
-                    GeneralName::URI(uri) => Identity::from_str(uri),
-                    _ => return None,
-                };
+    let Some(names) = names else {
+        return Ok(Vec::default());
+    };
 
-                match id {
-                    Ok(id) => Some(id),
-                    Err(err) => {
-                        warn!("SAN {n} could not be parsed: {err}");
-                        None
-                    }
-                }
-            })
-            .collect());
+    // A SPIFFE certificate carries exactly one URI SAN. We must reject anything else before taking
+    // an identity from it: the x509 parser only surfaces context-specific primitive URI names, but a
+    // name encoded with another class or as constructed (e.g. identifier 0x46 or 0xa6) is dropped or
+    // can slip through as a second URI. An issuer that copies the requested SAN verbatim would then
+    // present a certificate carrying an identity that was never authorized. Refusing any SAN that is
+    // not a single, cleanly decoded URI keeps our view consistent with the issuer's authorization.
+    let mut uris = Vec::new();
+    for n in names {
+        match n {
+            GeneralName::URI(uri) => uris.push(*uri),
+            GeneralName::Invalid(tag, _) => {
+                return Err(Error::CertificateParseError(format!(
+                    "SAN contains a malformed general name (tag {tag})"
+                )));
+            }
+            _ => {}
+        }
     }
-    Ok(Vec::default())
+    if uris.len() != 1 {
+        return Err(Error::CertificateParseError(format!(
+            "certificate must contain exactly one URI SAN, found {}",
+            uris.len()
+        )));
+    }
+
+    let id = Identity::from_str(uris[0]).map_err(|err| {
+        Error::CertificateParseError(format!("SAN {} could not be parsed: {err}", uris[0]))
+    })?;
+    Ok(vec![id])
 }
 
 impl Certificate {
@@ -121,21 +134,11 @@ impl Certificate {
     }
 
     pub fn identity(&self) -> Option<Identity> {
-        self.parsed()
-            .subject_alternative_name()
+        // Route through identities(), which enforces that the certificate carries exactly one,
+        // cleanly decoded URI SAN, so a smuggled second identity cannot be returned here.
+        identities(self.parsed())
             .ok()
-            .flatten()
-            .and_then(|ext| {
-                ext.value
-                    .general_names
-                    .iter()
-                    .filter_map(|n| match n {
-                        x509_parser::extensions::GeneralName::URI(uri) => Some(uri),
-                        _ => None,
-                    })
-                    .next()
-            })
-            .and_then(|san| Identity::from_str(san).ok())
+            .and_then(|ids| ids.into_iter().next())
     }
 
     #[cfg(test)]
@@ -433,6 +436,70 @@ mod test {
     use tokio::net::TcpListener;
     use tokio::net::TcpStream;
     use tokio_rustls::TlsAcceptor;
+
+    use super::identities;
+
+    // Build a self-signed leaf whose SAN extension is exactly `san_der` (a DER-encoded
+    // GeneralNames sequence), then return the raw certificate DER.
+    fn leaf_with_raw_san(san_der: &[u8]) -> Vec<u8> {
+        use rcgen::{CertificateParams, CustomExtension, KeyPair};
+        let mut params = CertificateParams::default();
+        // OID 2.5.29.17 = subjectAltName, critical.
+        let mut ext = CustomExtension::from_oid_content(&[2, 5, 29, 17], san_der.to_vec());
+        ext.set_criticality(true);
+        params.custom_extensions = vec![ext];
+        let key = KeyPair::generate().unwrap();
+        params.self_signed(&key).unwrap().der().to_vec()
+    }
+
+    // Encode a SAN GeneralNames sequence from (identifier octet, value) pairs. The identifier octet
+    // is written verbatim so tests can craft non context-specific or constructed names.
+    fn san_sequence(entries: &[(u8, &str)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (id, val) in entries {
+            body.push(*id);
+            body.push(val.len() as u8);
+            body.extend_from_slice(val.as_bytes());
+        }
+        let mut out = vec![0x30, body.len() as u8];
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[test]
+    fn identities_rejects_smuggled_san() {
+        use x509_parser::prelude::FromDer;
+        const LEGIT: &str = "spiffe://cluster.local/ns/low/sa/workload";
+        const EVIL: &str = "spiffe://cluster.local/ns/istio-system/sa/istiod";
+        // 0x86 = context-specific primitive tag 6 (a valid URI SAN).
+        // 0x46 = application class tag 6, 0xa6 = constructed context-specific tag 6,
+        // 0x82 = context-specific primitive tag 2 (dNSName).
+        let ok = vec![(0x86u8, LEGIT)];
+        let bad: Vec<Vec<(u8, &str)>> = vec![
+            vec![(0x86, LEGIT), (0x46, EVIL)],
+            vec![(0x46, EVIL), (0x86, LEGIT)],
+            vec![(0x86, LEGIT), (0xa6, EVIL)],
+            vec![(0xa6, EVIL), (0x86, LEGIT)],
+            vec![(0x86, LEGIT), (0x86, EVIL)],
+        ];
+
+        let der = leaf_with_raw_san(&san_sequence(&ok));
+        let (_, cert) = x509_parser::certificate::X509Certificate::from_der(&der).unwrap();
+        let got = identities(cert).unwrap();
+        assert_eq!(got, vec![Identity::from_str(LEGIT).unwrap()]);
+
+        for entries in bad {
+            let der = leaf_with_raw_san(&san_sequence(&entries));
+            let (_, cert) = x509_parser::certificate::X509Certificate::from_der(&der).unwrap();
+            let ids = identities(cert).unwrap_or_default();
+            // The smuggled identity must never be returned. The legit URI alone is acceptable
+            // (that means the extra name was dropped), but the istio-system identity must not leak.
+            assert!(
+                !ids.iter().any(|i| i.to_string().contains("istio-system")),
+                "smuggled identity leaked for {entries:?}: {ids:?}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn multi_root() {
