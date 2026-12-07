@@ -72,8 +72,20 @@ With the `boring` provider, the suites are selected from the FIPS provider's own
 removed or reordered but never added; `TLS_CHACHA20_POLY1305_SHA256` is not accepted.
 
 All ztunnel instances in a mesh should use the same value; instances without a suite in common cannot connect to each other.
-To change the value without an outage, roll out in two steps: first a value containing both the old and the new suites,
-then the new value.
+Change the value in steps that always leave every pair of instances one suite in common, and let each step finish rolling
+out before starting the next.
+
+Note that instances which predate this feature ignore `MESH_CIPHER_SUITES` entirely and always offer the two default
+suites, so the first intermediate value has to include those. Moving a mesh that has never set the variable to
+`TLS_AES_128_GCM_SHA256` alone takes three steps:
+
+| Step | Value | Why |
+|------|-------|-----|
+| 1 | *(unset)* | Roll out a ztunnel that reads the variable, still on the defaults. |
+| 2 | `TLS_AES_256_GCM_SHA384,TLS_AES_128_GCM_SHA256` | Instances not yet restarted offer the defaults, so the value must contain them. |
+| 3 | `TLS_AES_128_GCM_SHA256` | Every instance now offers this suite, so narrowing to it is safe. |
+
+Once every instance reads the variable, later changes need only the middle step: old suites plus new, then new alone.
 
 The suites in effect are visible, by the same names, in the `/config_dump` admin endpoint under `meshTls.cipherSuites`.
 
