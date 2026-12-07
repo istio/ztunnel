@@ -83,28 +83,40 @@ pub fn identity(result: &X509Result<X509Certificate>) -> Option<Identity> {
 }
 
 pub fn identities(cert: &X509Certificate) -> Result<Vec<Identity>, Error> {
+    let Some(uri) = uri_san(cert)? else {
+        return Ok(Vec::default());
+    };
+    let id = Identity::from_str(uri).map_err(|err| {
+        Error::CertificateParseError(format!("SAN {uri} could not be parsed: {err}"))
+    })?;
+    Ok(vec![id])
+}
+
+/// Returns the URI SAN of `cert`, or `None` if `cert` has no SAN extension.
+pub fn uri_san<'a>(cert: &X509Certificate<'a>) -> Result<Option<&'a str>, Error> {
     use x509_parser::prelude::*;
     let names = cert
         .subject_alternative_name()?
         .map(|x| &x.value.general_names);
 
     let Some(names) = names else {
-        return Ok(Vec::default());
+        return Ok(None);
     };
 
     // A SPIFFE certificate carries exactly one URI SAN. We must reject anything else before taking
-    // an identity from it: the x509 parser only surfaces context-specific primitive URI names, but a
-    // name encoded with another class or as constructed (e.g. identifier 0x46 or 0xa6) is dropped or
-    // can slip through as a second URI. An issuer that copies the requested SAN verbatim would then
-    // present a certificate carrying an identity that was never authorized. Refusing any SAN that is
-    // not a single, cleanly decoded URI keeps our view consistent with the issuer's authorization.
+    // an identity from it. A name encoded with another class or as constructed is not a clean URI:
+    // x509-parser fails to parse the whole SAN extension for 0x46, and it reads 0xa6 as a second
+    // URI. An issuer that copies the requested SAN verbatim would then present a certificate
+    // carrying an identity that was never authorized. Refusing any SAN that is not a single, cleanly
+    // decoded URI keeps our view consistent with the issuer's authorization.
     let mut uris = Vec::new();
     for n in names {
         match n {
             GeneralName::URI(uri) => uris.push(*uri),
             GeneralName::Invalid(tag, _) => {
                 return Err(Error::CertificateParseError(format!(
-                    "SAN contains a malformed general name (tag {tag})"
+                    "SAN contains a malformed general name (tag {})",
+                    tag.0
                 )));
             }
             _ => {}
@@ -116,11 +128,7 @@ pub fn identities(cert: &X509Certificate) -> Result<Vec<Identity>, Error> {
             uris.len()
         )));
     }
-
-    let id = Identity::from_str(uris[0]).map_err(|err| {
-        Error::CertificateParseError(format!("SAN {} could not be parsed: {err}", uris[0]))
-    })?;
-    Ok(vec![id])
+    Ok(Some(uris[0]))
 }
 
 impl Certificate {
@@ -558,6 +566,7 @@ mod test {
         // 0x86 = context-specific primitive tag 6 (a valid URI SAN).
         // 0x46 = application class tag 6, 0xa6 = constructed context-specific tag 6,
         // 0x82 = context-specific primitive tag 2 (dNSName).
+        // 0x80 = context-specific primitive tag 0, an otherName that x509-parser cannot decode.
         let ok = vec![(0x86u8, LEGIT)];
         let bad: Vec<Vec<(u8, &str)>> = vec![
             vec![(0x86, LEGIT), (0x46, EVIL)],
@@ -565,6 +574,7 @@ mod test {
             vec![(0x86, LEGIT), (0xa6, EVIL)],
             vec![(0xa6, EVIL), (0x86, LEGIT)],
             vec![(0x86, LEGIT), (0x86, EVIL)],
+            vec![(0x86, LEGIT), (0x80, EVIL)],
         ];
 
         let der = leaf_with_raw_san(&san_sequence(&ok));
@@ -575,13 +585,7 @@ mod test {
         for entries in bad {
             let der = leaf_with_raw_san(&san_sequence(&entries));
             let (_, cert) = x509_parser::certificate::X509Certificate::from_der(&der).unwrap();
-            let ids = identities(&cert).unwrap_or_default();
-            // The smuggled identity must never be returned. The legit URI alone is acceptable
-            // (that means the extra name was dropped), but the istio-system identity must not leak.
-            assert!(
-                !ids.iter().any(|i| i.to_string().contains("istio-system")),
-                "smuggled identity leaked for {entries:?}: {ids:?}"
-            );
+            assert!(identities(&cert).is_err(), "accepted {entries:?}");
         }
     }
 
@@ -1037,37 +1041,40 @@ mod test {
         use ServerIdentityMatch::SpiffeIdPrefix;
         let id = |s: &str| spiffe::SpiffeId::new(s).unwrap();
         let prefix = || SpiffeIdPrefix(id("spiffe://td/spire/agent"));
-        for (i, (server, want, ok)) in [
-            (&provider, SpiffeIdPrefix(id(agent)), true),
-            (&provider, prefix(), true),
-            (&provider, SpiffeIdPrefix(id("spiffe://td")), false),
+        // The error text tells which check rejected the certificate.
+        let mismatch = Some("exactly one SPIFFE ID");
+        let not_one_uri = Some("exactly one URI SAN");
+        for (i, (server, want, want_err)) in [
+            (&provider, SpiffeIdPrefix(id(agent)), None),
+            (&provider, prefix(), None),
+            (&provider, SpiffeIdPrefix(id("spiffe://td")), mismatch),
             (
                 &provider,
                 SpiffeIdPrefix(id("spiffe://td/spire/agen")),
-                false,
+                mismatch,
             ),
             (
                 &provider,
                 SpiffeIdPrefix(id("spiffe://td/spire/agent/k8s_psat/other")),
-                false,
+                mismatch,
             ),
-            (&agent_first, prefix(), false),
-            (&agent_last, prefix(), false),
-            (&dot_segment, prefix(), false),
-            (&empty_segment, prefix(), false),
-            (&other_trust_domain, prefix(), false),
+            (&agent_first, prefix(), not_one_uri),
+            (&agent_last, prefix(), not_one_uri),
+            (&dot_segment, prefix(), mismatch),
+            (&empty_segment, prefix(), mismatch),
+            (&other_trust_domain, prefix(), mismatch),
         ]
         .into_iter()
         .enumerate()
         {
             let name = format!("case {i}, {want:?}");
             let res = handshake(server, &client, want).await;
-            assert_eq!(res.is_ok(), ok, "{name}: {res:?}");
-            if let Err(e) = res {
-                assert!(
-                    e.to_string().contains("exactly one SPIFFE ID"),
-                    "{name}: {e}"
-                );
+            match want_err {
+                None => assert!(res.is_ok(), "{name}: {res:?}"),
+                Some(text) => {
+                    let e = res.expect_err(&name).to_string();
+                    assert!(e.contains(text), "{name}: {e}");
+                }
             }
         }
     }
