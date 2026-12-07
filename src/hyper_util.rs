@@ -301,8 +301,21 @@ impl<S> Server<S> {
             tokio::spawn(async move {
                 let stream = tokio_stream::wrappers::TcpListenerStream::new(bind);
                 let mut stream = stream.take_until(Box::pin(drain_stream.wait_for_drain()));
-                while let Some(Ok(socket)) = stream.next().await {
-                    socket.set_nodelay(true).unwrap();
+                while let Some(res) = stream.next().await {
+                    let socket = match res {
+                        Ok(socket) => socket,
+                        Err(e) => {
+                            warn!(component = name, "failed to accept connection: {e}");
+                            // Per-connection errors don't need a pause; others (e.g. EMFILE) would spin.
+                            if !is_connection_error(&e) {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
+                            continue;
+                        }
+                    };
+                    if let Err(e) = socket.set_nodelay(true) {
+                        debug!(component = name, "failed to set TCP_NODELAY: {e}");
+                    }
                     let drain = drain_connections.clone();
                     let state = state.clone();
                     let service = make_service(state);
@@ -335,4 +348,12 @@ impl<S> Server<S> {
             });
         }
     }
+}
+
+fn is_connection_error(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        e.kind(),
+        ConnectionAborted | ConnectionReset | ConnectionRefused
+    )
 }
