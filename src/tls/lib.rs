@@ -19,15 +19,70 @@ use crate::PQC_ENABLED;
 use crate::TLS12_ENABLED;
 use crate::identity::{self, Identity};
 
+#[cfg(feature = "tls-openssl")]
+use once_cell::sync::Lazy;
+#[cfg(feature = "tls-openssl")]
+use std::env;
 use std::fmt::Debug;
 
 use std::sync::Arc;
 
 use rustls;
 use rustls::crypto::CryptoProvider;
+#[cfg(all(feature = "tls-openssl", ossl350))]
+use rustls::crypto::SecureRandom;
 
 use rustls::ClientConfig;
 use rustls::ServerConfig;
+
+// Comma-separated cipher suite names. Empty or unset = use defaults.
+#[cfg(feature = "tls-openssl")]
+static MESH_CIPHER_SUITES: Lazy<Option<Vec<rustls::SupportedCipherSuite>>> = Lazy::new(|| {
+    use rustls_openssl::cipher_suite as cs;
+    let names: Vec<String> = match env::var("MESH_CIPHER_SUITES").ok() {
+        Some(s) => s
+            .split(',')
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .collect(),
+        None => {
+            tracing::info!("MESH_CIPHER_SUITES not set, using defaults");
+            return None;
+        }
+    };
+    if names.is_empty() {
+        tracing::info!("MESH_CIPHER_SUITES not set, using defaults");
+        return None;
+    }
+    let mut suites = Vec::new();
+    let mut applied = Vec::new();
+    for name in &names {
+        match name.as_str() {
+            "TLS_AES_256_GCM_SHA384" => {
+                suites.push(cs::TLS13_AES_256_GCM_SHA384);
+                applied.push(name.as_str());
+            }
+            "TLS_AES_128_GCM_SHA256" => {
+                suites.push(cs::TLS13_AES_128_GCM_SHA256);
+                applied.push(name.as_str());
+            }
+            "TLS_CHACHA20_POLY1305_SHA256" => {
+                suites.push(cs::TLS13_CHACHA20_POLY1305_SHA256);
+                applied.push(name.as_str());
+            }
+            unknown => {
+                tracing::warn!("MESH_CIPHER_SUITES: unknown cipher suite '{unknown}', ignoring")
+            }
+        }
+    }
+    if suites.is_empty() {
+        tracing::warn!("MESH_CIPHER_SUITES: all values unrecognized, falling back to defaults");
+        None
+    } else {
+        tracing::info!("MESH_CIPHER_SUITES: applied {applied:?}");
+        Some(suites)
+    }
+});
 
 #[async_trait::async_trait]
 pub trait ControlPlaneClientCertProvider: Send + Sync {
@@ -123,19 +178,23 @@ pub(super) fn provider() -> Arc<CryptoProvider> {
 
 #[cfg(feature = "tls-openssl")]
 pub(super) fn provider() -> Arc<CryptoProvider> {
-    let mut cipher_suites = vec![
-        rustls_openssl::cipher_suite::TLS13_AES_256_GCM_SHA384,
-        rustls_openssl::cipher_suite::TLS13_AES_128_GCM_SHA256,
-    ];
-    if *TLS12_ENABLED {
-        // Add TLS 1.2 FIPS-compatible cipher suites
-        cipher_suites.extend([
-            rustls_openssl::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-            rustls_openssl::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-            rustls_openssl::cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-            rustls_openssl::cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-        ]);
-    }
+    let cipher_suites = if let Some(suites) = MESH_CIPHER_SUITES.as_ref() {
+        suites.clone()
+    } else {
+        let mut suites = vec![
+            rustls_openssl::cipher_suite::TLS13_AES_256_GCM_SHA384,
+            rustls_openssl::cipher_suite::TLS13_AES_128_GCM_SHA256,
+        ];
+        if *TLS12_ENABLED {
+            suites.extend([
+                rustls_openssl::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                rustls_openssl::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                rustls_openssl::cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                rustls_openssl::cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            ]);
+        }
+        suites
+    };
 
     let kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup> = if *PQC_ENABLED {
         // To use PQC with OpenSSL provider the binary needs to be
@@ -153,10 +212,17 @@ pub(super) fn provider() -> Arc<CryptoProvider> {
             panic!("COMPLIANCE_POLICY=pqc requires compilation with OpenSSL >=3.5.0");
         }
     } else {
-        vec![
+        let mut groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup> = Vec::new();
+        // Prefer hybrid MLKEM outside FIPS mode when OpenSSL supports it.
+        #[cfg(ossl350)]
+        if openssl::version::number() >= 0x30500000 && !rustls_openssl::SecureRandom.fips() {
+            groups.push(rustls_openssl::kx_group::X25519MLKEM768);
+        }
+        groups.extend([
             rustls_openssl::kx_group::SECP256R1,
             rustls_openssl::kx_group::SECP384R1,
-        ]
+        ]);
+        groups
     };
 
     Arc::new(CryptoProvider {
@@ -311,16 +377,48 @@ pub mod tests {
 
     #[test]
     #[cfg(feature = "tls-openssl")]
-    fn test_openssl_provider_kx_groups_valid() {
-        // Provider must have valid key exchange groups regardless of PQC state
+    fn test_openssl_provider_excludes_x25519_in_fips_mode() {
+        use rustls::crypto::SecureRandom;
+
+        // Explicit PQC mode intentionally overrides the default group selection.
+        if !rustls_openssl::SecureRandom.fips() || *crate::PQC_ENABLED {
+            return;
+        }
         let provider = super::provider();
-        let expected_len = if *crate::PQC_ENABLED { 1 } else { 2 };
         assert_eq!(
-            provider.kx_groups.len(),
-            expected_len,
-            "PQC={} should have {} kx groups",
-            *crate::PQC_ENABLED,
-            expected_len
+            provider
+                .kx_groups
+                .iter()
+                .map(|g| g.name())
+                .collect::<Vec<_>>(),
+            vec![rustls::NamedGroup::secp256r1, rustls::NamedGroup::secp384r1],
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "tls-openssl")]
+    fn test_openssl_provider_kx_groups_valid() {
+        #[cfg(ossl350)]
+        use rustls::crypto::SecureRandom;
+
+        let provider = super::provider();
+        let mut expected = Vec::new();
+        #[cfg(ossl350)]
+        if openssl::version::number() >= 0x30500000
+            && (*crate::PQC_ENABLED || !rustls_openssl::SecureRandom.fips())
+        {
+            expected.push(rustls::NamedGroup::X25519MLKEM768);
+        }
+        if !*crate::PQC_ENABLED {
+            expected.extend([rustls::NamedGroup::secp256r1, rustls::NamedGroup::secp384r1]);
+        }
+        assert_eq!(
+            provider
+                .kx_groups
+                .iter()
+                .map(|g| g.name())
+                .collect::<Vec<_>>(),
+            expected,
         );
     }
 
