@@ -119,21 +119,26 @@ const DEFAULT_TLS12_SUITES: &[CipherSuite] = &[
 
 fn parse_cipher_suites(val: &str) -> Vec<CipherSuite> {
     let mut suites: Vec<CipherSuite> = Vec::new();
+    let mut unknown: Vec<&str> = Vec::new();
     let mut any = false;
     for name in val.split(',').map(str::trim).filter(|v| !v.is_empty()) {
         any = true;
         match SUPPORTED_CIPHER_SUITES.iter().find(|(n, _)| *n == name) {
             Some((_, id)) if !suites.contains(id) => suites.push(*id),
             Some(_) => {}
-            None => tracing::warn!(
-                "unknown cipher suite {name:?}, ignoring. Expected names: {}",
-                SUPPORTED_CIPHER_SUITES
-                    .iter()
-                    .map(|(n, _)| *n)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            None if !unknown.contains(&name) => unknown.push(name),
+            None => {}
         }
+    }
+    if !unknown.is_empty() {
+        tracing::warn!(
+            "unknown cipher suites {unknown:?}, ignoring. Expected names: {}",
+            SUPPORTED_CIPHER_SUITES
+                .iter()
+                .map(|(n, _)| *n)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
     if any && suites.is_empty() {
         tracing::warn!("all configured cipher suites were unrecognized, falling back to defaults");
@@ -395,6 +400,7 @@ fn display_list<T: ToString>(i: &[T]) -> String {
 
 #[cfg(test)]
 pub mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use crate::identity::Identity;
@@ -918,6 +924,160 @@ pub mod tests {
         assert_eq!(
             custom.signature_verification_algorithms.supported_schemes(),
             fips.signature_verification_algorithms.supported_schemes()
+        );
+    }
+
+    // ---- handshake tests ----
+    //
+    // Everything above asserts on `CryptoProvider::cipher_suites`. These run a real TLS 1.3
+    // handshake over loopback and check the three client-visible behaviours the README promises:
+    // configured suites replace the defaults, the client's order decides, and peers with no suite
+    // in common cannot connect. Only AES-128 and AES-256 are used, so these run on every backend
+    // including boring's FIPS list.
+
+    /// Accepts any server certificate: these tests exercise suite negotiation, not identity, and
+    /// the mock certs carry SPIFFE URI SANs rather than a name a default verifier would match.
+    #[derive(Debug)]
+    struct AnyServerCert(Arc<rustls::crypto::CryptoProvider>);
+
+    impl rustls::client::danger::ServerCertVerifier for AnyServerCert {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &rustls::pki_types::ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    /// Handshakes over loopback with `client_suites` offered by the client and `server_suites` by
+    /// the server, returning the suite that was negotiated.
+    async fn negotiate(
+        client_suites: &[CipherSuite],
+        server_suites: &[CipherSuite],
+    ) -> Result<CipherSuite, String> {
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+        let tls13: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+        let cert = generate_test_certs(
+            &TestIdentity::Identity("spiffe://td/ns/n/sa/a".parse::<Identity>().unwrap()),
+            Duration::ZERO,
+            Duration::from_secs(3600),
+        );
+
+        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            provider_with_suites(server_suites, false),
+        ))
+        .with_protocol_versions(tls13)
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            cert.cert_and_intermediates_der(),
+            cert.private_key.clone_key(),
+        )
+        .unwrap();
+
+        let client_provider = Arc::new(provider_with_suites(client_suites, false));
+        let client_config = rustls::ClientConfig::builder_with_provider(client_provider.clone())
+            .with_protocol_versions(tls13)
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyServerCert(client_provider)))
+            .with_no_client_auth();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            TlsAcceptor::from(Arc::new(server_config))
+                .accept(stream)
+                .await
+                .map_err(|e| e.to_string())
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let client = TlsConnector::from(Arc::new(client_config))
+            .connect(name, stream)
+            .await
+            .map_err(|e| e.to_string())?;
+        // Surface a server-side rejection too, rather than losing it with the task.
+        accept.await.unwrap()?;
+
+        Ok(client
+            .get_ref()
+            .1
+            .negotiated_cipher_suite()
+            .expect("a completed handshake has a negotiated suite")
+            .suite())
+    }
+
+    #[tokio::test]
+    async fn handshake_uses_the_configured_suite() {
+        assert_eq!(negotiate(&[AES128], &[AES128]).await.unwrap(), AES128);
+        assert_eq!(negotiate(&[AES256], &[AES256]).await.unwrap(), AES256);
+    }
+
+    #[tokio::test]
+    async fn handshake_follows_client_preference() {
+        // Same server list both times, opposite client order: whichever the client puts first is
+        // what gets negotiated, which is what the README promises.
+        assert_eq!(
+            negotiate(&[AES128, AES256], &[AES256, AES128])
+                .await
+                .unwrap(),
+            AES128
+        );
+        assert_eq!(
+            negotiate(&[AES256, AES128], &[AES256, AES128])
+                .await
+                .unwrap(),
+            AES256
+        );
+    }
+
+    #[tokio::test]
+    async fn handshake_fails_without_a_common_suite() {
+        let err = negotiate(&[AES256], &[AES128]).await.unwrap_err();
+        assert!(
+            err.to_lowercase().contains("handshake"),
+            "expected a handshake failure, got: {err}"
         );
     }
 }
