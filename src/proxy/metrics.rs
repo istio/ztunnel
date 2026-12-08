@@ -466,9 +466,7 @@ impl Metrics {
     }
 
     pub fn record_on_demand_dns(&self, labels: &OnDemandDnsLabels) {
-        if let Some(e) = &self.evictor {
-            e.on_demand_dns_used(labels);
-        }
+        let _pin = self.evictor.as_ref().map(|e| e.pin_on_demand_dns(labels));
         self.on_demand_dns.get_or_create(labels).inc();
     }
 
@@ -485,7 +483,7 @@ impl Metrics {
             open_sockets: _,
             crl_policy_rejections: _,
             crl_untracked_connections: _,
-            on_demand_dns: _, // Not tied to a connection; see Evictor::on_demand_dns_used.
+            on_demand_dns: _, // Not tied to a connection; see Evictor::pin_on_demand_dns.
             evictor: _,
         } = self;
         connection_opens.remove(l);
@@ -706,10 +704,7 @@ impl ConnectionResultBuilder {
     pub fn record_retry<E: std::error::Error + 'static>(&self, err: &E) {
         let mut tl = self.tl.clone();
         tl.response_flags = failure_reason(err);
-        // Track before incrementing, so a concurrent sweep cannot evict the series in between.
-        if let Some(e) = &self.metrics.evictor {
-            e.touch(&tl);
-        }
+        let _pin = self.metrics.evictor.as_ref().map(|e| e.pin(&tl));
         self.metrics.connection_retries.get_or_create(&tl).inc();
         event!(
             target: "access",
@@ -841,8 +836,9 @@ impl ConnectionResult {
         self.recorded = true;
         let tl = &self.tl;
 
-        // Track before incrementing, so a concurrent sweep cannot evict the series in between and
-        // lose the increment.
+        // Pinned until the end of the function, so a concurrent sweep cannot evict the series
+        // between the open connection being released and the writes below.
+        let _pin = self.metrics.evictor.as_ref().map(|e| e.pin(tl));
         if let (Some(e), Some(open_tl)) = (&self.metrics.evictor, &self.open_tl) {
             e.connection_closed(open_tl, tl);
         }

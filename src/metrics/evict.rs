@@ -52,8 +52,43 @@ pub struct Evictor {
     ttl: Duration,
     hasher: RandomState,
     shards: [Shard; SHARDS],
-    /// Last time each on-demand DNS series was incremented. They are not tied to a connection.
-    on_demand_dns: Mutex<HashMap<OnDemandDnsLabels, Instant>>,
+    /// Writers in flight and last use of each on-demand DNS series. They are not tied to a
+    /// connection.
+    on_demand_dns: Mutex<HashMap<OnDemandDnsLabels, (usize, Instant)>>,
+}
+
+/// Keeps a series from being swept while it is written; see [Evictor::pin].
+#[must_use]
+pub struct Pin<'a> {
+    evictor: &'a Evictor,
+    labels: &'a CommonTrafficLabels,
+}
+
+impl Drop for Pin<'_> {
+    fn drop(&mut self) {
+        self.evictor.with_state(self.labels, |s| {
+            s.active = s.active.saturating_sub(1);
+            s.last_active = Instant::now();
+        });
+    }
+}
+
+/// Keeps an on-demand DNS series from being swept while it is written; see
+/// [Evictor::pin_on_demand_dns].
+#[must_use]
+pub struct DnsPin<'a> {
+    evictor: &'a Evictor,
+    labels: &'a OnDemandDnsLabels,
+}
+
+impl Drop for DnsPin<'_> {
+    fn drop(&mut self) {
+        let mut m = self.evictor.on_demand_dns.lock().expect("evictor mutex");
+        if let Some((active, last)) = m.get_mut(self.labels) {
+            *active = active.saturating_sub(1);
+            *last = Instant::now();
+        }
+    }
 }
 
 impl Evictor {
@@ -116,26 +151,33 @@ impl Evictor {
         }
     }
 
-    /// Marks `labels` as recently active without affecting its open connection count, for series
-    /// written outside a connection's open/close.
-    pub fn touch(&self, labels: &CommonTrafficLabels) {
-        self.with_state(labels, |s| s.last_active = Instant::now());
-    }
-
-    /// Records that the on-demand DNS series `labels` is about to be written. Call before
-    /// creating the series, so a concurrent sweep cannot evict it in between.
-    pub fn on_demand_dns_used(&self, labels: &OnDemandDnsLabels) {
-        let mut m = self.on_demand_dns.lock().expect("evictor mutex");
-        match m.get_mut(labels) {
-            Some(t) => *t = Instant::now(),
-            None => {
-                m.insert(labels.clone(), Instant::now());
-            }
+    /// Keeps `labels` from being swept until the returned guard is dropped, for series written
+    /// outside a connection's open/close. Hold it across the write, so a concurrent sweep cannot
+    /// evict the series in between and have the write recreate it untracked.
+    pub fn pin<'a>(&'a self, labels: &'a CommonTrafficLabels) -> Pin<'a> {
+        self.with_state(labels, |s| s.active += 1);
+        Pin {
+            evictor: self,
+            labels,
         }
     }
 
-    /// Calls `evict` for every on-demand DNS series unused for at least `ttl`, and stops tracking
-    /// it. Returns the number evicted.
+    /// Like [Self::pin], for an on-demand DNS series.
+    pub fn pin_on_demand_dns<'a>(&'a self, labels: &'a OnDemandDnsLabels) -> DnsPin<'a> {
+        self.on_demand_dns
+            .lock()
+            .expect("evictor mutex")
+            .entry(labels.clone())
+            .or_insert((0, Instant::now()))
+            .0 += 1;
+        DnsPin {
+            evictor: self,
+            labels,
+        }
+    }
+
+    /// Calls `evict` for every on-demand DNS series with no writers in flight that has been unused
+    /// for at least `ttl`, and stops tracking it. Returns the number evicted.
     pub fn sweep_on_demand_dns(
         &self,
         now: Instant,
@@ -147,8 +189,8 @@ impl Evictor {
         self.on_demand_dns
             .lock()
             .expect("evictor mutex")
-            .retain(|labels, last| {
-                let due = now.saturating_duration_since(*last) >= ttl;
+            .retain(|labels, (active, last)| {
+                let due = *active == 0 && now.saturating_duration_since(*last) >= ttl;
                 if due {
                     evict(labels);
                     evicted += 1;
@@ -247,6 +289,33 @@ mod tests {
         e.closed_at(&l, &l, t1);
         assert!(swept(&e, t0 + Duration::from_secs(70)).is_empty());
         assert_eq!(swept(&e, t1 + Duration::from_secs(60)), vec![l]);
+    }
+
+    #[test]
+    fn pinned_series_are_not_evicted() {
+        let e = Evictor::new(Duration::from_secs(60));
+        let l = labels(RequestProtocol::tcp);
+        let later = Instant::now() + Duration::from_secs(600);
+        let pin = e.pin(&l);
+        assert!(swept(&e, later).is_empty());
+        let sweep_idle = |ttl| e.sweep_idle(later, ttl, |_| {});
+        assert_eq!(sweep_idle(Duration::ZERO), 0);
+
+        // Unpinning counts as activity.
+        drop(pin);
+        assert!(swept(&e, Instant::now()).is_empty());
+        assert_eq!(swept(&e, Instant::now() + Duration::from_secs(61)), vec![l]);
+    }
+
+    #[test]
+    fn pinned_on_demand_dns_is_not_evicted() {
+        let e = Evictor::new(Duration::from_secs(60));
+        let l = OnDemandDnsLabels::new();
+        let later = Instant::now() + Duration::from_secs(600);
+        let pin = e.pin_on_demand_dns(&l);
+        assert_eq!(e.sweep_on_demand_dns(later, Duration::ZERO, |_| {}), 0);
+        drop(pin);
+        assert_eq!(e.sweep_on_demand_dns(later, Duration::ZERO, |_| {}), 1);
     }
 
     #[test]
