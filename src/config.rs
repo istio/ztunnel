@@ -78,6 +78,7 @@ const POOL_UNUSED_RELEASE_TIMEOUT: &str = "POOL_UNUSED_RELEASE_TIMEOUT";
 const OUTBOUND_CONNECT_MAX_RETRIES: &str = "OUTBOUND_CONNECT_MAX_RETRIES";
 const OUTBOUND_CONNECT_BASE_BACKOFF: &str = "OUTBOUND_CONNECT_BASE_BACKOFF";
 const OUTBOUND_CONNECT_MAX_BACKOFF: &str = "OUTBOUND_CONNECT_MAX_BACKOFF";
+const METRICS_EVICTION_TTL: &str = "METRICS_EVICTION_TTL";
 // CONNECTION_TERMINATION_DEADLINE configures an explicit deadline
 const CONNECTION_TERMINATION_DEADLINE: &str = "CONNECTION_TERMINATION_DEADLINE";
 // TERMINATION_GRACE_PERIOD_SECONDS configures the Kubernetes terminationGracePeriodSeconds configuration.
@@ -108,6 +109,8 @@ const DEFAULT_CLUSTER_ID: &str = "Kubernetes";
 const DEFAULT_CLUSTER_DOMAIN: &str = "cluster.local";
 const DEFAULT_TTL: Duration = Duration::from_secs(60 * 60 * 24); // 24 hours
 const DEFAULT_POOL_UNUSED_RELEASE_TIMEOUT: Duration = Duration::from_secs(60 * 5); // 5 minutes
+const DEFAULT_METRICS_EVICTION_TTL: Duration = Duration::from_secs(0); // disabled
+pub const MIN_METRICS_EVICTION_TTL: Duration = Duration::from_secs(1);
 const DEFAULT_POOL_MAX_STREAMS_PER_CONNECTION: u16 = 100; //Go: 100, Hyper: 200, Envoy: 2147483647 (lol), Spec recommended minimum 100
 
 const DEFAULT_OUTBOUND_CONNECT_MAX_RETRIES: usize = 0;
@@ -240,6 +243,10 @@ pub struct Config {
     pub outbound_connect_base_backoff: Duration,
     /// Upper bound on the delay between outbound connect retries.
     pub outbound_connect_max_backoff: Duration,
+
+    /// How long a connection metric series may be idle (no open connections or activity) before it is evicted on scrape.
+    /// Zero disables eviction; otherwise at least 1s.
+    pub metrics_eviction_ttl: Duration,
 
     pub socks5_addr: Option<SocketAddr>,
     pub admin_addr: Address,
@@ -571,6 +578,17 @@ fn parse_proxy_config() -> Result<ProxyConfig, Error> {
     construct_proxy_config(mesh_config_path, pc_env).map_err(Error::ProxyConfig)
 }
 
+fn validate_metrics_eviction_ttl(ttl: Duration) -> Result<Duration, Error> {
+    if !ttl.is_zero() && ttl < MIN_METRICS_EVICTION_TTL {
+        return Err(Error::EnvVar(
+            METRICS_EVICTION_TTL.to_string(),
+            format!("{ttl:?}"),
+            format!("must be zero or at least {MIN_METRICS_EVICTION_TTL:?}"),
+        ));
+    }
+    Ok(ttl)
+}
+
 pub fn construct_config(pc: ProxyConfig) -> Result<Config, Error> {
     let ipv6_enabled = parse::<bool>(IPV6_ENABLED)?.unwrap_or(true);
     let ipv6_localhost_enabled = if ipv6_enabled {
@@ -825,6 +843,11 @@ pub fn construct_config(pc: ProxyConfig) -> Result<Config, Error> {
             OUTBOUND_CONNECT_MAX_BACKOFF,
             DEFAULT_OUTBOUND_CONNECT_MAX_BACKOFF,
         )?,
+
+        metrics_eviction_ttl: validate_metrics_eviction_ttl(parse_duration_default(
+            METRICS_EVICTION_TTL,
+            DEFAULT_METRICS_EVICTION_TTL,
+        )?)?,
 
         // window size: per-stream limit
         window_size: parse_default(HTTP2_STREAM_WINDOW_SIZE, 4 * 1024 * 1024)?,
@@ -1294,6 +1317,28 @@ pub mod tests {
             let value: AsciiMetadataValue = AsciiMetadataValue::from_str(&v).unwrap();
             assert!(metadata.vec.contains(&(key, value)));
         }
+    }
+
+    #[test]
+    fn test_metrics_eviction_ttl() {
+        let build = || construct_config(ProxyConfig::default()).unwrap();
+        unsafe {
+            env::remove_var(METRICS_EVICTION_TTL);
+            assert_eq!(build().metrics_eviction_ttl, DEFAULT_METRICS_EVICTION_TTL);
+            env::set_var(METRICS_EVICTION_TTL, "30s");
+            assert_eq!(build().metrics_eviction_ttl, Duration::from_secs(30));
+            // Zero disables eviction.
+            env::set_var(METRICS_EVICTION_TTL, "0s");
+            assert_eq!(build().metrics_eviction_ttl, Duration::ZERO);
+            env::remove_var(METRICS_EVICTION_TTL);
+        }
+    }
+
+    #[test]
+    fn test_validate_metrics_eviction_ttl() {
+        assert!(validate_metrics_eviction_ttl(Duration::ZERO).is_ok());
+        assert!(validate_metrics_eviction_ttl(MIN_METRICS_EVICTION_TTL).is_ok());
+        assert!(validate_metrics_eviction_ttl(Duration::from_millis(500)).is_err());
     }
 
     #[test]
