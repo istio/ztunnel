@@ -341,6 +341,16 @@ pub mod tests {
     }
 
     #[test]
+    #[cfg(feature = "tls-aws-lc")]
+    fn test_aws_lc_provider_prefers_pqc() {
+        let provider = super::provider();
+        assert_eq!(
+            provider.kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
+
+    #[test]
     #[cfg(feature = "tls-openssl")]
     fn test_openssl_provider_kx_groups_valid() {
         // Provider must have valid key exchange groups regardless of PQC state
