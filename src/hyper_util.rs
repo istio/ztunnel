@@ -234,9 +234,12 @@ impl<S> Server<S> {
                     let socket = match res {
                         Ok(socket) => socket,
                         Err(e) => {
-                            warn!(component = name, "failed to accept connection: {e}");
+                            if proxy::util::is_runtime_shutdown(&e) {
+                                break;
+                            }
                             // Per-connection errors don't need a pause; others (e.g. EMFILE) would spin.
                             if !is_connection_error(&e) {
+                                warn!(component = name, "failed to accept connection: {e}");
                                 tokio::time::sleep(Duration::from_millis(50)).await;
                             }
                             continue;
