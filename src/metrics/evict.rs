@@ -14,16 +14,27 @@
 
 //! Idle-based eviction of connection metric series.
 //!
-//! The [Evictor] remembers when each connection label set was last active. A series is dropped by
-//! the first scrape after it has had no open connections and no new activity for the configured
-//! TTL. This bounds metric cardinality for short-lived workloads without tracking workload
-//! lifecycle at all.
+//! The [Evictor] remembers when each connection label set was last active. A series is dropped once
+//! it has had no open connections and no new activity for the configured TTL: by the first scrape
+//! after that by default, or by [evict_periodically] when an eviction interval is set. This bounds
+//! metric cardinality for short-lived workloads without tracking workload lifecycle at all.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::hash::{BuildHasher, RandomState};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use prometheus_client::collector::Collector;
+use prometheus_client::encoding::{DescriptorEncoder, EncodeLabelSet, EncodeMetric};
+use prometheus_client::metrics::MetricType;
+use prometheus_client::metrics::counter::ConstCounter;
+use prometheus_client::metrics::gauge::ConstGauge;
+use prometheus_client::registry::Registry;
+use tracing::debug;
+
+use crate::config::Config;
 use crate::proxy::metrics::{CommonTrafficLabels, OnDemandDnsLabels};
 
 /// A source of metric series that can be evicted when idle.
@@ -31,6 +42,22 @@ pub trait Evictable: Send + Sync {
     /// Evicts series idle for at least `ttl`. Returns the number evicted, or None if eviction is
     /// disabled.
     fn evict_idle(&self, ttl: Duration) -> Option<usize>;
+
+    /// Eviction totals for each group of label sets this source tracks. Empty if eviction is
+    /// disabled.
+    fn eviction_stats(&self) -> Vec<EvictionStats>;
+}
+
+/// Eviction totals for one group of label sets, exported by [EvictionCollector].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvictionStats {
+    /// The metrics keyed by these label sets, named by their prefix: `tcp` for the connection
+    /// metrics, `on_demand_dns` or `dns`.
+    pub group: &'static str,
+    /// Label sets evicted since start-up.
+    pub evicted: u64,
+    /// Label sets tracked now.
+    pub tracked: usize,
 }
 
 /// Number of independently locked shards. Connections open and close on the proxy hot path, so
@@ -55,6 +82,10 @@ pub struct Evictor {
     /// Writers in flight and last use of each on-demand DNS series. They are not tied to a
     /// connection.
     on_demand_dns: Mutex<HashMap<OnDemandDnsLabels, (usize, Instant)>>,
+    /// Connection label sets evicted so far.
+    evicted: AtomicU64,
+    /// On-demand DNS label sets evicted so far.
+    evicted_on_demand_dns: AtomicU64,
 }
 
 /// Keeps a series from being swept while it is written; see [Evictor::pin].
@@ -98,6 +129,8 @@ impl Evictor {
             hasher: RandomState::new(),
             shards: Default::default(),
             on_demand_dns: Default::default(),
+            evicted: Default::default(),
+            evicted_on_demand_dns: Default::default(),
         }
     }
 
@@ -197,16 +230,36 @@ impl Evictor {
                 }
                 !due
             });
+        self.evicted_on_demand_dns
+            .fetch_add(evicted as u64, Ordering::Relaxed);
         evicted
     }
 
     /// Number of label sets currently tracked.
     pub fn tracked(&self) -> usize {
-        self.shards
+        self.stats().iter().map(|s| s.tracked).sum()
+    }
+
+    /// Eviction totals for connection and on-demand DNS label sets.
+    pub fn stats(&self) -> [EvictionStats; 2] {
+        let connections = self
+            .shards
             .iter()
             .map(|s| s.lock().expect("evictor mutex").len())
-            .sum::<usize>()
-            + self.on_demand_dns.lock().expect("evictor mutex").len()
+            .sum();
+        let on_demand_dns = self.on_demand_dns.lock().expect("evictor mutex").len();
+        [
+            EvictionStats {
+                group: "tcp",
+                evicted: self.evicted.load(Ordering::Relaxed),
+                tracked: connections,
+            },
+            EvictionStats {
+                group: "on_demand_dns",
+                evicted: self.evicted_on_demand_dns.load(Ordering::Relaxed),
+                tracked: on_demand_dns,
+            },
+        ]
     }
 
     /// Calls `evict` for every connection label set with no open connections
@@ -240,7 +293,92 @@ impl Evictor {
                 !due
             });
         }
+        self.evicted.fetch_add(evicted as u64, Ordering::Relaxed);
         evicted
+    }
+}
+
+/// Evicts series idle for at least `metrics_eviction_ttl` from every source once per
+/// `metrics_eviction_interval`, for as long as the future is polled. This replaces eviction on
+/// scrape, so that eviction does not depend on how often, or by how many scrapers, metrics are
+/// scraped. The interval must not be zero.
+pub async fn evict_periodically(config: Arc<Config>, sources: Vec<Arc<dyn Evictable>>) {
+    let ttl = config.metrics_eviction_ttl;
+    let mut ticks = tokio::time::interval(config.metrics_eviction_interval);
+    // After a stall, sweep once and then wait a full interval, rather than sweeping several times
+    // in a row to catch up.
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick completes at once, when nothing can have been idle for a TTL yet.
+    ticks.tick().await;
+    loop {
+        ticks.tick().await;
+        let evicted: usize = sources.iter().filter_map(|s| s.evict_idle(ttl)).sum();
+        if evicted > 0 {
+            debug!(evicted, "evicted idle metric label sets");
+        }
+    }
+}
+
+/// Exports, for every group of label sets of every source, how many have been evicted and how
+/// many are tracked now.
+pub struct EvictionCollector {
+    sources: Vec<Arc<dyn Evictable>>,
+}
+
+impl EvictionCollector {
+    pub fn register(registry: &mut Registry, sources: Vec<Arc<dyn Evictable>>) {
+        registry.register_collector(Box::new(EvictionCollector { sources }));
+    }
+}
+
+impl fmt::Debug for EvictionCollector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EvictionCollector")
+            .field("sources", &self.sources.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct GroupLabels {
+    metric_group: &'static str,
+}
+
+impl Collector for EvictionCollector {
+    fn encode(&self, mut encoder: DescriptorEncoder) -> Result<(), fmt::Error> {
+        let stats: Vec<EvictionStats> = self
+            .sources
+            .iter()
+            .flat_map(|s| s.eviction_stats())
+            .collect();
+        if stats.is_empty() {
+            return Ok(());
+        }
+        let mut family = encoder.encode_descriptor(
+            "metrics_evicted_label_sets",
+            "The total number of idle label sets evicted from metrics (unstable).",
+            None,
+            MetricType::Counter,
+        )?;
+        for s in &stats {
+            let labels = GroupLabels {
+                metric_group: s.group,
+            };
+            ConstCounter::new(s.evicted).encode(family.encode_family(&labels)?)?;
+        }
+        let mut family = encoder.encode_descriptor(
+            "metrics_tracked_label_sets",
+            "The current number of label sets tracked for eviction (unstable).",
+            None,
+            MetricType::Gauge,
+        )?;
+        for s in &stats {
+            let labels = GroupLabels {
+                metric_group: s.group,
+            };
+            ConstGauge::new(s.tracked as i64).encode(family.encode_family(&labels)?)?;
+        }
+        Ok(())
     }
 }
 
@@ -332,5 +470,149 @@ mod tests {
         e.connection_closed(&open, &closed);
         assert!(swept(&e, Instant::now()).is_empty());
         assert_eq!(swept(&e, Instant::now() + Duration::from_secs(61)).len(), 2);
+    }
+
+    #[test]
+    fn stats_count_evictions_per_group() {
+        let e = Evictor::new(Duration::from_secs(60));
+        let (idle, open) = (labels(RequestProtocol::tcp), labels(RequestProtocol::http));
+        e.connection_opened(&idle);
+        e.connection_closed(&idle, &idle);
+        e.connection_opened(&open);
+        drop(e.pin_on_demand_dns(&OnDemandDnsLabels::new()));
+        let stats = |e: &Evictor| e.stats().map(|s| (s.group, s.evicted, s.tracked));
+        assert_eq!(stats(&e), [("tcp", 0, 2), ("on_demand_dns", 0, 1)]);
+
+        let later = Instant::now() + Duration::from_secs(61);
+        e.sweep(later, |_| {});
+        e.sweep_on_demand_dns(later, e.ttl(), |_| {});
+        assert_eq!(stats(&e), [("tcp", 1, 1), ("on_demand_dns", 1, 0)]);
+        // Totals only go up.
+        e.connection_opened(&idle);
+        assert_eq!(stats(&e), [("tcp", 1, 2), ("on_demand_dns", 1, 0)]);
+    }
+
+    #[derive(Default)]
+    struct FakeSource {
+        stats: Vec<EvictionStats>,
+        /// The TTL of each call to evict_idle.
+        calls: Mutex<Vec<Duration>>,
+    }
+
+    impl Evictable for FakeSource {
+        fn evict_idle(&self, ttl: Duration) -> Option<usize> {
+            self.calls.lock().unwrap().push(ttl);
+            Some(0)
+        }
+
+        fn eviction_stats(&self) -> Vec<EvictionStats> {
+            self.stats.clone()
+        }
+    }
+
+    fn encode(sources: Vec<Arc<dyn Evictable>>) -> String {
+        let mut registry = Registry::default();
+        EvictionCollector::register(registry.sub_registry_with_prefix("istio"), sources);
+        let mut out = String::new();
+        prometheus_client::encoding::text::encode(&mut out, &registry).unwrap();
+        out
+    }
+
+    #[test]
+    fn collector_exports_stats_of_every_source() {
+        let stats = |group, evicted, tracked| EvictionStats {
+            group,
+            evicted,
+            tracked,
+        };
+        let out = encode(vec![
+            Arc::new(FakeSource {
+                stats: vec![stats("tcp", 3, 5), stats("on_demand_dns", 0, 1)],
+                ..Default::default()
+            }),
+            // Eviction disabled: nothing to report.
+            Arc::new(FakeSource::default()),
+            Arc::new(FakeSource {
+                stats: vec![stats("dns", 2, 0)],
+                ..Default::default()
+            }),
+        ]);
+        for line in [
+            "# TYPE istio_metrics_evicted_label_sets counter",
+            "istio_metrics_evicted_label_sets_total{metric_group=\"tcp\"} 3",
+            "istio_metrics_evicted_label_sets_total{metric_group=\"on_demand_dns\"} 0",
+            "istio_metrics_evicted_label_sets_total{metric_group=\"dns\"} 2",
+            "# TYPE istio_metrics_tracked_label_sets gauge",
+            "istio_metrics_tracked_label_sets{metric_group=\"tcp\"} 5",
+            "istio_metrics_tracked_label_sets{metric_group=\"on_demand_dns\"} 1",
+            "istio_metrics_tracked_label_sets{metric_group=\"dns\"} 0",
+        ] {
+            assert!(out.lines().any(|l| l == line), "missing {line:?}:\n{out}");
+        }
+    }
+
+    #[test]
+    fn collector_exports_nothing_when_disabled() {
+        assert_eq!(encode(vec![Arc::new(FakeSource::default())]), "# EOF\n");
+        assert_eq!(encode(vec![]), "# EOF\n");
+    }
+
+    /// Runs [evict_periodically] over two sources.
+    fn spawn_timer(
+        interval: Duration,
+        ttl: Duration,
+    ) -> ([Arc<FakeSource>; 2], tokio::task::JoinHandle<()>) {
+        let sources: [Arc<FakeSource>; 2] = Default::default();
+        let config = Config {
+            metrics_eviction_interval: interval,
+            metrics_eviction_ttl: ttl,
+            ..crate::test_helpers::test_config()
+        };
+        let task = tokio::spawn(evict_periodically(
+            Arc::new(config),
+            sources.iter().map(|s| s.clone() as _).collect(),
+        ));
+        (sources, task)
+    }
+
+    fn calls(sources: &[Arc<FakeSource>; 2]) -> [Vec<Duration>; 2] {
+        sources.each_ref().map(|s| s.calls.lock().unwrap().clone())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn evicts_every_source_once_per_interval() {
+        let (interval, ttl) = (Duration::from_secs(10), Duration::from_secs(60));
+        let (sources, task) = spawn_timer(interval, ttl);
+
+        // Not at start-up.
+        tokio::time::sleep(interval / 2).await;
+        assert!(calls(&sources).iter().all(Vec::is_empty));
+        // Then once per interval, with the configured TTL.
+        tokio::time::sleep(interval).await;
+        assert_eq!(calls(&sources), [vec![ttl], vec![ttl]]);
+        tokio::time::sleep(interval).await;
+        assert_eq!(calls(&sources), [vec![ttl, ttl], vec![ttl, ttl]]);
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sweeps_once_after_a_stall() {
+        let interval = Duration::from_secs(10);
+        let (sources, task) = spawn_timer(interval, Duration::from_secs(60));
+        let sweeps = || calls(&sources)[0].len();
+        tokio::time::sleep(interval / 2).await;
+
+        // Miss the ticks at 10s, 20s and 30s, as if the runtime had been blocked until 35s.
+        tokio::time::advance(interval * 3).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(sweeps(), 1, "one sweep, not one per missed tick");
+        // The next sweep is a full interval after that one (45s), not on the old schedule (40s).
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert_eq!(sweeps(), 1);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(sweeps(), 2);
+        task.abort();
     }
 }
