@@ -79,6 +79,7 @@ const OUTBOUND_CONNECT_MAX_RETRIES: &str = "OUTBOUND_CONNECT_MAX_RETRIES";
 const OUTBOUND_CONNECT_BASE_BACKOFF: &str = "OUTBOUND_CONNECT_BASE_BACKOFF";
 const OUTBOUND_CONNECT_MAX_BACKOFF: &str = "OUTBOUND_CONNECT_MAX_BACKOFF";
 const METRICS_EVICTION_TTL: &str = "METRICS_EVICTION_TTL";
+const METRICS_EVICTION_INTERVAL: &str = "METRICS_EVICTION_INTERVAL";
 // CONNECTION_TERMINATION_DEADLINE configures an explicit deadline
 const CONNECTION_TERMINATION_DEADLINE: &str = "CONNECTION_TERMINATION_DEADLINE";
 // TERMINATION_GRACE_PERIOD_SECONDS configures the Kubernetes terminationGracePeriodSeconds configuration.
@@ -111,6 +112,8 @@ const DEFAULT_TTL: Duration = Duration::from_secs(60 * 60 * 24); // 24 hours
 const DEFAULT_POOL_UNUSED_RELEASE_TIMEOUT: Duration = Duration::from_secs(60 * 5); // 5 minutes
 const DEFAULT_METRICS_EVICTION_TTL: Duration = Duration::from_secs(0); // disabled
 pub const MIN_METRICS_EVICTION_TTL: Duration = Duration::from_secs(1);
+const DEFAULT_METRICS_EVICTION_INTERVAL: Duration = Duration::from_secs(0); // evict on scrape
+const MIN_METRICS_EVICTION_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_POOL_MAX_STREAMS_PER_CONNECTION: u16 = 100; //Go: 100, Hyper: 200, Envoy: 2147483647 (lol), Spec recommended minimum 100
 
 const DEFAULT_OUTBOUND_CONNECT_MAX_RETRIES: usize = 0;
@@ -244,9 +247,16 @@ pub struct Config {
     /// Upper bound on the delay between outbound connect retries.
     pub outbound_connect_max_backoff: Duration,
 
-    /// How long a connection metric series may be idle (no open connections or activity) before it is evicted on scrape.
+    /// How long a connection metric series may be idle (no open connections or activity) before it is evicted.
     /// Zero disables eviction; otherwise at least 1s.
     pub metrics_eviction_ttl: Duration,
+
+    /// How often idle metric series are evicted in the background. Zero evicts on each scrape instead;
+    /// otherwise at least 1s, and `metrics_eviction_ttl` must be set.
+    /// Unlike eviction on scrape, this can evict a series before its last value is scraped, unless
+    /// `metrics_eviction_ttl` is longer than the scrape interval. A series goes between one TTL and
+    /// one TTL plus one interval after its last activity.
+    pub metrics_eviction_interval: Duration,
 
     pub socks5_addr: Option<SocketAddr>,
     pub admin_addr: Address,
@@ -589,6 +599,30 @@ fn validate_metrics_eviction_ttl(ttl: Duration) -> Result<Duration, Error> {
     Ok(ttl)
 }
 
+fn validate_metrics_eviction_interval(
+    interval: Duration,
+    ttl: Duration,
+) -> Result<Duration, Error> {
+    let invalid = |reason: String| {
+        Err(Error::EnvVar(
+            METRICS_EVICTION_INTERVAL.to_string(),
+            format!("{interval:?}"),
+            reason,
+        ))
+    };
+    if interval.is_zero() {
+        Ok(interval)
+    } else if ttl.is_zero() {
+        invalid(format!("requires a non-zero {METRICS_EVICTION_TTL}"))
+    } else if interval < MIN_METRICS_EVICTION_INTERVAL {
+        invalid(format!(
+            "must be zero or at least {MIN_METRICS_EVICTION_INTERVAL:?}"
+        ))
+    } else {
+        Ok(interval)
+    }
+}
+
 pub fn construct_config(pc: ProxyConfig) -> Result<Config, Error> {
     let ipv6_enabled = parse::<bool>(IPV6_ENABLED)?.unwrap_or(true);
     let ipv6_localhost_enabled = if ipv6_enabled {
@@ -787,6 +821,15 @@ pub fn construct_config(pc: ProxyConfig) -> Result<Config, Error> {
         _ => None,
     };
 
+    let metrics_eviction_ttl = validate_metrics_eviction_ttl(parse_duration_default(
+        METRICS_EVICTION_TTL,
+        DEFAULT_METRICS_EVICTION_TTL,
+    )?)?;
+    let metrics_eviction_interval = validate_metrics_eviction_interval(
+        parse_duration_default(METRICS_EVICTION_INTERVAL, DEFAULT_METRICS_EVICTION_INTERVAL)?,
+        metrics_eviction_ttl,
+    )?;
+
     let socket_config_defaults = SocketConfig::default();
 
     // Read ztunnel identity and workload info from Downward API if available
@@ -844,10 +887,8 @@ pub fn construct_config(pc: ProxyConfig) -> Result<Config, Error> {
             DEFAULT_OUTBOUND_CONNECT_MAX_BACKOFF,
         )?,
 
-        metrics_eviction_ttl: validate_metrics_eviction_ttl(parse_duration_default(
-            METRICS_EVICTION_TTL,
-            DEFAULT_METRICS_EVICTION_TTL,
-        )?)?,
+        metrics_eviction_ttl,
+        metrics_eviction_interval,
 
         // window size: per-stream limit
         window_size: parse_default(HTTP2_STREAM_WINDOW_SIZE, 4 * 1024 * 1024)?,
@@ -1327,6 +1368,10 @@ pub mod tests {
             assert_eq!(build().metrics_eviction_ttl, DEFAULT_METRICS_EVICTION_TTL);
             env::set_var(METRICS_EVICTION_TTL, "30s");
             assert_eq!(build().metrics_eviction_ttl, Duration::from_secs(30));
+            // METRICS_EVICTION_INTERVAL is not set here: tests that build a config in parallel can
+            // read the TTL before it is set and the interval after, and their config would then be
+            // invalid. test_validate_metrics_eviction_interval covers the rules instead.
+            assert_eq!(build().metrics_eviction_interval, Duration::ZERO);
             // Zero disables eviction.
             env::set_var(METRICS_EVICTION_TTL, "0s");
             assert_eq!(build().metrics_eviction_ttl, Duration::ZERO);
@@ -1339,6 +1384,28 @@ pub mod tests {
         assert!(validate_metrics_eviction_ttl(Duration::ZERO).is_ok());
         assert!(validate_metrics_eviction_ttl(MIN_METRICS_EVICTION_TTL).is_ok());
         assert!(validate_metrics_eviction_ttl(Duration::from_millis(500)).is_err());
+    }
+
+    #[test]
+    fn test_validate_metrics_eviction_interval() {
+        let ttl = Duration::from_secs(60);
+        let validate = validate_metrics_eviction_interval;
+        // Zero evicts on scrape, with or without a TTL.
+        assert_eq!(
+            validate(Duration::ZERO, Duration::ZERO).unwrap(),
+            Duration::ZERO
+        );
+        assert_eq!(validate(Duration::ZERO, ttl).unwrap(), Duration::ZERO);
+        assert_eq!(
+            validate(MIN_METRICS_EVICTION_INTERVAL, ttl).unwrap(),
+            MIN_METRICS_EVICTION_INTERVAL
+        );
+        // An interval longer than the TTL is allowed: series then go up to TTL + interval after
+        // their last activity.
+        assert!(validate(ttl * 2, ttl).is_ok());
+        assert!(validate(Duration::from_millis(500), ttl).is_err());
+        let err = validate(Duration::from_secs(30), Duration::ZERO).unwrap_err();
+        assert!(err.to_string().contains(METRICS_EVICTION_TTL), "{err}");
     }
 
     #[test]

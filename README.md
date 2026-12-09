@@ -148,6 +148,15 @@ Metrics for the data plane worker pool Tokio runtime.
 - Worker park count (`tokio_worker_park_count`): Per-worker counter with `worker` label
 - Worker park/unpark count (`tokio_worker_park_unpark_count`): Per-worker counter with `worker` label
 
+#### Metrics eviction metrics
+
+Exported only when `METRICS_EVICTION_TTL` is set. Both are labeled by `metric_group`: `tcp` (the TCP traffic metrics), `on_demand_dns`, or `dns` (the DNS proxy metrics, only when the DNS proxy is on).
+
+By default, idle series are evicted when metrics are scraped, after the scrape has exported them. With `METRICS_EVICTION_INTERVAL` set, they are evicted on that interval instead, whether or not anything scrapes. Keep the TTL longer than the scrape interval in that mode: otherwise the last values of a short-lived series can be evicted before they are scraped. A series goes between one TTL and one TTL plus one interval after its last activity.
+
+- Evicted label sets (`istio_metrics_evicted_label_sets_total`): the number of idle label sets evicted from those metrics
+- Tracked label sets (`istio_metrics_tracked_label_sets`): the current number of label sets tracked for eviction
+
 #### Identity metrics
 
 - Workload certificate expiry (`istio_cert_expiry_timestamp_seconds`): Unix timestamp when the workload certificate expires, labeled by `identity` (SPIFFE URI) and `uid` (pod UID; empty for identity-keyed certificates)
