@@ -28,7 +28,7 @@ use crate::config::RootCert;
 use crate::identity::{AuthSource, CaClient};
 use crate::test_helpers::FAKE_JWT;
 use crate::test_helpers::hyper_tower;
-use crate::tls::csr::EccCurve;
+use crate::tls::csr::KeyAlgorithm;
 use crate::xds::istio::ca::istio_certificate_service_server::{
     IstioCertificateService, IstioCertificateServiceServer,
 };
@@ -85,7 +85,7 @@ impl CaServer {
             AuthSource::StaticToken(FAKE_JWT.to_string(), "Kubernetes".to_string()),
             true,
             60 * 60 * 24,
-            EccCurve::P256,
+            KeyAlgorithm::EcdsaP256,
             Vec::new(),
         )
         .await

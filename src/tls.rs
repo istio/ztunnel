@@ -63,6 +63,9 @@ pub enum Error {
     #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
     RcgenError(Arc<rcgen::Error>),
 
+    #[error("workload key algorithm {0} requires the tls-aws-lc build")]
+    UnsupportedKeyAlgorithm(csr::KeyAlgorithm),
+
     #[error("failed to build server verifier: {0}")]
     ServerVerifierBuilderError(#[from] VerifierBuilderError),
 

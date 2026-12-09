@@ -30,7 +30,7 @@ use hyper::Uri;
 use hyper::http::uri::InvalidUri;
 
 use crate::strng::Strng;
-use crate::tls::csr::EccCurve;
+use crate::tls::csr::KeyAlgorithm;
 use crate::{identity, state};
 #[cfg(any(test, feature = "testing"))]
 use {crate::test_helpers::MpscAckReceiver, crate::xds::LocalConfig, tokio::sync::Mutex};
@@ -59,6 +59,7 @@ const PREFERED_SERVICE_NAMESPACE: &str = "PREFERED_SERVICE_NAMESPACE";
 const CA_ADDRESS: &str = "CA_ADDRESS";
 const SECRET_TTL: &str = "SECRET_TTL";
 const ECC_CURVE: &str = "ECC_CURVE";
+const WORKLOAD_KEY_ALGORITHM: &str = "WORKLOAD_KEY_ALGORITHM";
 const FAKE_CA: &str = "FAKE_CA";
 const ZTUNNEL_WORKER_THREADS: &str = "ZTUNNEL_WORKER_THREADS";
 const ZTUNNEL_CPU_LIMIT: &str = "ZTUNNEL_CPU_LIMIT";
@@ -294,8 +295,9 @@ pub struct Config {
 
     /// TTL for CSR requests
     pub secret_ttl: Duration,
-    /// Elliptic curve for workload keys and CSR signatures.
-    pub ecc_curve: EccCurve,
+    /// Algorithm of the workload key the CSR is generated and signed with
+    /// (WORKLOAD_KEY_ALGORITHM, falling back to ECC_CURVE).
+    pub workload_key_algorithm: KeyAlgorithm,
     /// YAML config for local XDS workloads
     #[serde(skip_serializing)]
     pub local_xds_config: Option<ConfigSource>,
@@ -425,6 +427,41 @@ where
     <T as FromStr>::Err: std::error::Error + Sync + Send,
 {
     parse(env).map(|v| v.unwrap_or(default))
+}
+
+/// WORKLOAD_KEY_ALGORITHM wins when set; otherwise ECC_CURVE (P256/P384) applies.
+fn resolve_workload_key_algorithm(
+    workload_key_algorithm: Option<String>,
+    ecc_curve: Option<&str>,
+) -> Result<KeyAlgorithm, Error> {
+    if let Some(val) = workload_key_algorithm {
+        let alg: KeyAlgorithm = val.parse().map_err(|e: serde::de::value::Error| {
+            Error::EnvVar(
+                WORKLOAD_KEY_ALGORITHM.to_string(),
+                val.clone(),
+                e.to_string(),
+            )
+        })?;
+        if !alg.is_supported() {
+            return Err(Error::EnvVar(
+                WORKLOAD_KEY_ALGORITHM.to_string(),
+                val,
+                "requires the tls-aws-lc build".to_string(),
+            ));
+        }
+        return Ok(alg);
+    }
+
+    match ecc_curve {
+        None => Ok(KeyAlgorithm::default()),
+        Some("P256") => Ok(KeyAlgorithm::EcdsaP256),
+        Some("P384") => Ok(KeyAlgorithm::EcdsaP384),
+        Some(other) => Err(Error::EnvVar(
+            ECC_CURVE.to_string(),
+            other.to_string(),
+            "expected P256 or P384".to_string(),
+        )),
+    }
 }
 
 fn parse_duration(env: &str) -> Result<Option<Duration>, Error> {
@@ -918,7 +955,10 @@ pub fn construct_config(pc: ProxyConfig) -> Result<Config, Error> {
         alt_ca_hostname: parse(ALT_CA_HOSTNAME)?,
 
         secret_ttl: parse_duration_default(SECRET_TTL, DEFAULT_TTL)?,
-        ecc_curve: parse::<EccCurve>(ECC_CURVE)?.unwrap_or_default(),
+        workload_key_algorithm: resolve_workload_key_algorithm(
+            parse(WORKLOAD_KEY_ALGORITHM)?,
+            parse::<String>(ECC_CURVE)?.as_deref(),
+        )?,
         local_xds_config,
         xds_on_demand: parse_default(XDS_ON_DEMAND, false)?,
         proxy_metadata: pc.proxy_metadata,
@@ -1332,6 +1372,64 @@ pub mod tests {
             assert_eq!(build().metrics_eviction_ttl, Duration::ZERO);
             env::remove_var(METRICS_EVICTION_TTL);
         }
+    }
+
+    #[test]
+    fn test_workload_key_algorithm_precedence() {
+        let resolve = |alg: Option<&str>, curve: Option<&str>| {
+            resolve_workload_key_algorithm(alg.map(String::from), curve)
+        };
+        assert_eq!(resolve(None, None).unwrap(), KeyAlgorithm::EcdsaP256);
+        assert_eq!(
+            resolve(None, Some("P384")).unwrap(),
+            KeyAlgorithm::EcdsaP384
+        );
+        assert_eq!(
+            resolve(Some("ECDSA_P256"), Some("P384")).unwrap(),
+            KeyAlgorithm::EcdsaP256
+        );
+
+        let err = resolve(Some("ML_DSA_99"), Some("P384"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ML_DSA_99"), "{err}");
+        assert!(err.contains("expected one of `RSA_2048`"), "{err}");
+        assert!(resolve(None, Some("P521")).is_err());
+    }
+
+    #[cfg(feature = "tls-aws-lc")]
+    #[test]
+    fn test_workload_key_algorithm_all_supported() {
+        for name in [
+            "RSA_2048",
+            "RSA_3072",
+            "RSA_4096",
+            "ECDSA_P256",
+            "ECDSA_P384",
+            "ML_DSA_44",
+            "ML_DSA_65",
+            "ML_DSA_87",
+        ] {
+            let alg = resolve_workload_key_algorithm(Some(name.to_string()), Some("P384")).unwrap();
+            assert_eq!(alg.to_string(), name);
+        }
+    }
+
+    #[cfg(not(feature = "tls-aws-lc"))]
+    #[test]
+    fn test_workload_key_algorithm_rejects_unsupported() {
+        for name in ["ML_DSA_65", "RSA_2048"] {
+            let err = resolve_workload_key_algorithm(Some(name.to_string()), None)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(name), "{err}");
+            assert!(err.contains("requires the tls-aws-lc build"), "{err}");
+        }
+
+        assert_eq!(
+            resolve_workload_key_algorithm(Some("ECDSA_P256".to_string()), None).unwrap(),
+            KeyAlgorithm::EcdsaP256
+        );
     }
 
     #[test]
