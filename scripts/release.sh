@@ -26,6 +26,14 @@ case $(uname -m) in
   *) echo "unsupported architecture"; exit 1;;
 esac
 
+if [[ "$ARCH" == "arm64" ]]; then
+  # jemalloc fixes its page size at build time and fails to start on kernels
+  # with larger pages. arm64 kernels can use 4K, 16K or 64K pages, so build
+  # for 64K, which also works on the smaller ones.
+  # See https://github.com/istio/ztunnel/issues/2231
+  export JEMALLOC_SYS_WITH_LG_PAGE=16
+fi
+
 if [[ "$TLS_MODE" == "boring" ]]; then
   if [[ "$ARCH" == "arm64" ]]; then
     # TODO(https://github.com/istio/ztunnel/issues/357) clean up this hack
