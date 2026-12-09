@@ -123,6 +123,18 @@ pub fn generate_test_certs_with_root(
     rng: Option<&mut dyn rand::RngCore>,
     ca_key: &[u8],
 ) -> (String, String) {
+    generate_test_certs_with_key(id, not_before, not_after, rng, ca_key, TEST_PKEY)
+}
+
+/// Like `generate_test_certs_with_root`, but the leaf uses the given PKCS#8 PEM key.
+pub fn generate_test_certs_with_key(
+    id: &TestIdentity,
+    not_before: SystemTime,
+    not_after: SystemTime,
+    rng: Option<&mut dyn rand::RngCore>,
+    ca_key: &[u8],
+    leaf_key: &[u8],
+) -> (String, String) {
     use rcgen::*;
     let serial_number = {
         let mut data = [0u8; 20];
@@ -162,7 +174,7 @@ pub fn generate_test_certs_with_root(
             .collect(),
     };
 
-    let kp = KeyPair::from_pem(std::str::from_utf8(TEST_PKEY).unwrap()).unwrap();
+    let kp = KeyPair::from_pem(std::str::from_utf8(leaf_key).unwrap()).unwrap();
     let ca_kp = KeyPair::from_pem(std::str::from_utf8(ca_key).unwrap()).unwrap();
     let key = kp.serialize_pem();
     let issuer = Issuer::from_params(&p, &ca_kp);
