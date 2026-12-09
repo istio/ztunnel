@@ -97,6 +97,10 @@ const UNSTABLE_ENABLE_SOCKS5: &str = "UNSTABLE_ENABLE_SOCKS5";
 
 const CRL_PATH: &str = "CRL_PATH";
 
+/// Placeholder substituted for config values that may carry credentials. Matches the
+/// wording istiod uses so redacted output looks the same across the control plane.
+pub const REDACTED: &str = "[redacted]";
+
 const DEFAULT_WORKER_THREADS: u16 = 2;
 // Fraction of the node's logical cores used for worker threads when no explicit CPU limit is set.
 const DEFAULT_WORKER_THREAD_CPU_FRACTION: f64 = 0.25;
@@ -194,7 +198,7 @@ impl serde::Serialize for MetadataVector {
 
         // Values may carry credentials for the XDS server or CA, so only the keys are exposed.
         for (k, _) in &self.vec {
-            seq.serialize_element(&(k.to_string(), "<redacted>"))?;
+            seq.serialize_element(&(k.to_string(), REDACTED))?;
         }
         seq.end()
     }
@@ -1340,7 +1344,7 @@ pub mod tests {
             )],
         };
         let out = serde_json::to_string(&metadata).unwrap();
-        assert_eq!(out, r#"[["authorization","<redacted>"]]"#);
+        assert_eq!(out, r#"[["authorization","[redacted]"]]"#);
     }
 
     #[test]
