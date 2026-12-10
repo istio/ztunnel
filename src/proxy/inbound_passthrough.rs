@@ -108,6 +108,7 @@ impl InboundPassthrough {
                             return;
                         }
                         error!("Failed TCP handshake {}", e);
+                        util::accept_error_backoff(&e).await;
                     }
                 }
             }
