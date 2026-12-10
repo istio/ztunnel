@@ -226,7 +226,7 @@ pub mod mock {
     use tokio::sync::RwLock;
     use tokio::time::Instant;
 
-    use crate::identity::{CacheKey, Identity};
+    use crate::identity::CacheKey;
 
     use super::*;
 
@@ -291,11 +291,7 @@ pub mod mock {
             key: &CacheKey,
         ) -> Result<tls::WorkloadCertificate, Error> {
             let id = key.identity();
-            let Identity::Spiffe {
-                trust_domain: td,
-                namespace: ns,
-                ..
-            } = id;
+            let (td, ns) = (id.trust_domain(), id.namespace());
             if td == "error" {
                 return Err(match ns.as_str() {
                     "forgotten" => Error::Forgotten,

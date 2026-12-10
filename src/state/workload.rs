@@ -788,14 +788,9 @@ struct WorkloadIdentity {
 
 impl From<&Identity> for WorkloadIdentity {
     fn from(value: &Identity) -> Self {
-        let Identity::Spiffe {
-            namespace,
-            service_account,
-            ..
-        } = value;
         WorkloadIdentity {
-            namespace: namespace.clone(),
-            service_account: service_account.clone(),
+            namespace: value.namespace().clone(),
+            service_account: value.service_account().clone(),
         }
     }
 }

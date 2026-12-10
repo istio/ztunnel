@@ -509,17 +509,9 @@ impl<'a> TestWorkloadBuilder<'a> {
     }
 
     pub fn identity(mut self, identity: identity::Identity) -> Self {
-        match identity {
-            identity::Identity::Spiffe {
-                trust_domain,
-                namespace,
-                service_account,
-            } => {
-                self.w.workload.service_account = service_account;
-                self.w.workload.namespace = namespace;
-                self.w.workload.trust_domain = trust_domain;
-            }
-        }
+        self.w.workload.service_account = identity.service_account().clone();
+        self.w.workload.namespace = identity.namespace().clone();
+        self.w.workload.trust_domain = identity.trust_domain().clone();
         self
     }
 
