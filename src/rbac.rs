@@ -525,6 +525,14 @@ mod tests {
         }
     }
 
+    /// `tls_conn` with an extended ID.
+    fn tls_conn_extended() -> Connection {
+        Connection {
+            src_identity: Some("spiffe://td/t/1/ns/namespace/sa/account".parse().unwrap()),
+            ..tls_conn()
+        }
+    }
+
     #[test_case(RbacAction::Allow; "allow")]
     #[test_case(RbacAction::Deny; "deny")]
     fn rbac_empty_policy(action: RbacAction) {
@@ -724,29 +732,42 @@ mod tests {
     rbac_test!(namespaces, vec![StringMatch::Exact("namespace".into())],
         &plaintext_conn() => false,
         &tls_conn() => true,
-        &tls_conn_alt() => false);
+        &tls_conn_alt() => false,
+        &tls_conn_extended() => true);
     rbac_test!(not_namespaces, vec![StringMatch::Exact("namespace".into())],
         &plaintext_conn() => true,
         &tls_conn() => false,
-        &tls_conn_alt() => true);
+        &tls_conn_alt() => true,
+        &tls_conn_extended() => false);
 
     rbac_test!(service_accounts, vec![ServiceAccountMatch {namespace: "namespace".into(), service_account: "account".into() }],
         &plaintext_conn() => false,
         &tls_conn() => true,
-        &tls_conn_alt() => false);
+        &tls_conn_alt() => false,
+        &tls_conn_extended() => true);
     rbac_test!(not_service_accounts, vec![ServiceAccountMatch {namespace: "namespace".into(), service_account: "account".into() }],
         &plaintext_conn() => true,
         &tls_conn() => false,
-        &tls_conn_alt() => true);
+        &tls_conn_alt() => true,
+        &tls_conn_extended() => false);
 
+    // `principals` match the full ID.
     rbac_test!(principals, vec![StringMatch::Exact("td/ns/namespace/sa/account".into())],
         &plaintext_conn() => false,
         &tls_conn() => true,
-        &tls_conn_alt() => false);
+        &tls_conn_alt() => false,
+        &tls_conn_extended() => false);
     rbac_test!(not_principals, vec![StringMatch::Exact("td/ns/namespace/sa/account".into())],
         &plaintext_conn() => true,
         &tls_conn() => false,
-        &tls_conn_alt() => true);
+        &tls_conn_alt() => true,
+        &tls_conn_extended() => true);
+    rbac_test!(principals_extended, principals, vec![StringMatch::Exact("td/t/1/ns/namespace/sa/account".into())],
+        &tls_conn() => false,
+        &tls_conn_extended() => true);
+    rbac_test!(not_principals_extended, not_principals, vec![StringMatch::Exact("td/t/1/ns/namespace/sa/account".into())],
+        &tls_conn() => true,
+        &tls_conn_extended() => false);
 
     rbac_test!(source_ips, vec![IpNet::new("127.0.0.1".parse().unwrap(), 32).unwrap()],
         &plaintext_conn() => true,

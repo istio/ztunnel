@@ -806,7 +806,8 @@ async fn check_from_waypoint(
     src_ip: &IpAddr,
 ) -> bool {
     let is_waypoint = |wl: &Workload| {
-        Some(wl.identity()).as_ref() == src_identity && wl.workload_ips.contains(src_ip)
+        src_identity.is_some_and(|id| id.matches_expected(&wl.identity()))
+            && wl.workload_ips.contains(src_ip)
     };
     check_gateway_address(state, upstream.waypoint.as_ref(), is_waypoint).await
 }

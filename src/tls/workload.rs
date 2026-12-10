@@ -253,7 +253,7 @@ impl IdentityVerifier {
         })?;
         trace!("verifying server identities {id:?} against {want:?}");
         for ident in id.iter() {
-            if let Some(_i) = want.iter().find(|id| id == &ident) {
+            if let Some(_i) = want.iter().find(|id| ident.matches_expected(id)) {
                 return Ok(());
             }
         }
