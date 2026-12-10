@@ -786,11 +786,11 @@ struct WorkloadIdentity {
     service_account: Strng,
 }
 
-impl From<&Identity> for WorkloadIdentity {
-    fn from(value: &Identity) -> Self {
+impl From<&Workload> for WorkloadIdentity {
+    fn from(w: &Workload) -> Self {
         WorkloadIdentity {
-            namespace: value.namespace().clone(),
-            service_account: value.service_account().clone(),
+            namespace: w.namespace.clone(),
+            service_account: w.service_account.clone(),
         }
     }
 }
@@ -997,7 +997,7 @@ impl WorkloadStore {
         // Only track local nodes to avoid overhead
         if self.local_node.is_none() || self.local_node.as_ref() == Some(&w.node) {
             self.node_local_by_identity
-                .entry((&w.identity()).into())
+                .entry(WorkloadIdentity::from(&*w))
                 .or_default()
                 .insert(w.uid.clone());
         }
@@ -1029,7 +1029,7 @@ impl WorkloadStore {
                         }
                     }
                 }
-                let id = (&prev.identity()).into();
+                let id = WorkloadIdentity::from(&*prev);
                 if let Some(set) = self.node_local_by_identity.get_mut(&id) {
                     set.remove(&prev.uid);
                     if set.is_empty() {
@@ -1101,7 +1101,16 @@ impl WorkloadStore {
         if self.local_node.is_none() || self.local_node.as_ref() == Some(node_name) {
             // This was a workload on the node... now check if there are any remaining workloads with
             // this identity on the node.
-            !self.node_local_by_identity.contains_key(&identity.into())
+            // Only workload identities are indexed, so an `Identity::Other` ID never matches.
+            let (Some(namespace), Some(service_account)) =
+                (identity.namespace(), identity.service_account())
+            else {
+                return false;
+            };
+            !self.node_local_by_identity.contains_key(&WorkloadIdentity {
+                namespace: namespace.clone(),
+                service_account: service_account.clone(),
+            })
         } else {
             false
         }
