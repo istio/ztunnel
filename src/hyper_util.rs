@@ -230,6 +230,7 @@ impl<S> Server<S> {
             tokio::spawn(async move {
                 let stream = tokio_stream::wrappers::TcpListenerStream::new(bind);
                 let mut stream = stream.take_until(Box::pin(drain_stream.wait_for_drain()));
+                let mut last_warn: Option<Instant> = None;
                 while let Some(res) = stream.next().await {
                     let socket = match res {
                         Ok(socket) => socket,
@@ -239,7 +240,10 @@ impl<S> Server<S> {
                             }
                             // Per-connection errors don't need a pause; others (e.g. EMFILE) would spin.
                             if !is_connection_error(&e) {
-                                warn!(component = name, "failed to accept connection: {e}");
+                                if last_warn.is_none_or(|t| t.elapsed() >= ACCEPT_WARN_INTERVAL) {
+                                    warn!(component = name, "failed to accept connection: {e}");
+                                    last_warn = Some(Instant::now());
+                                }
                                 tokio::time::sleep(Duration::from_millis(50)).await;
                             }
                             continue;
@@ -295,6 +299,8 @@ impl<S> Server<S> {
         }
     }
 }
+
+const ACCEPT_WARN_INTERVAL: Duration = Duration::from_secs(5);
 
 fn is_connection_error(e: &std::io::Error) -> bool {
     use std::io::ErrorKind::*;
