@@ -912,6 +912,55 @@ mod test {
         tokio::try_join!(tls.accept(accepted), connector.connect(stream)).map(|_| ())
     }
 
+    fn cert_for(id: &str) -> WorkloadCertificate {
+        crate::tls::mock::generate_test_certs(
+            &TestIdentity::Uris(vec![id.into()]),
+            Duration::ZERO,
+            Duration::from_secs(60),
+        )
+    }
+
+    fn one_of(id: &str) -> ServerIdentityMatch {
+        ServerIdentityMatch::OneOf(vec![Identity::from_str(id).unwrap()])
+    }
+
+    /// Outbound: a server with an extended ID satisfies the canonical expectation.
+    #[tokio::test]
+    async fn extended_spiffe_id_outbound() {
+        helpers::initialize_telemetry();
+        let client = cert_for("spiffe://td/ns/n/sa/client");
+        let server = cert_for("spiffe://td/tenant/t1/ns/n/sa/a");
+        let cases = [
+            ("spiffe://td/ns/n/sa/a", true),
+            ("spiffe://td/tenant/t1/ns/n/sa/a", true),
+            ("spiffe://td/tenant/t2/ns/n/sa/a", false),
+            ("spiffe://td/ns/n/sa/other", false),
+            ("spiffe://td/ns/other/sa/a", false),
+            ("spiffe://td2/ns/n/sa/a", false),
+        ];
+        for (expected, ok) in cases {
+            let res = handshake(&server, &client, one_of(expected)).await;
+            assert_eq!(res.is_ok(), ok, "{expected}: {res:?}");
+        }
+    }
+
+    /// Inbound: a client with an extended ID in the server's trust domain is accepted.
+    #[tokio::test]
+    async fn extended_spiffe_id_inbound() {
+        helpers::initialize_telemetry();
+        let server = cert_for("spiffe://td/ns/n/sa/a");
+        let cases = [
+            ("spiffe://td/tenant/t1/ns/n/sa/client", true),
+            ("spiffe://td2/tenant/t1/ns/n/sa/client", false),
+            ("spiffe://td/sa/client/ns/n", false),
+            ("spiffe://td/actor/ws1/bot", false),
+        ];
+        for (id, ok) in cases {
+            let res = handshake(&server, &cert_for(id), one_of("spiffe://td/ns/n/sa/a")).await;
+            assert_eq!(res.is_ok(), ok, "{id}: {res:?}");
+        }
+    }
+
     #[test]
     fn from_der_round_trip() {
         let pem = crate::tls::mock::generate_test_certs(
