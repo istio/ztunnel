@@ -310,12 +310,12 @@ impl<S> Server<S> {
                                 break;
                             }
                             // Per-connection errors don't need a pause; others (e.g. EMFILE) would spin.
-                            if !is_connection_error(&e) {
+                            if !proxy::util::is_connection_error(&e) {
                                 if last_warn.is_none_or(|t| t.elapsed() >= ACCEPT_WARN_INTERVAL) {
                                     warn!(component = name, "failed to accept connection: {e}");
                                     last_warn = Some(Instant::now());
                                 }
-                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                tokio::time::sleep(proxy::util::ACCEPT_ERROR_BACKOFF).await;
                             }
                             continue;
                         }
@@ -358,11 +358,3 @@ impl<S> Server<S> {
 }
 
 const ACCEPT_WARN_INTERVAL: Duration = Duration::from_secs(5);
-
-fn is_connection_error(e: &std::io::Error) -> bool {
-    use std::io::ErrorKind::*;
-    matches!(
-        e.kind(),
-        ConnectionAborted | ConnectionReset | ConnectionRefused
-    )
-}
