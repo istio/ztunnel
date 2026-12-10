@@ -129,9 +129,23 @@ impl Identity {
         }
     }
 
-    pub fn trust_domain(&self) -> Strng {
+    pub fn trust_domain(&self) -> &Strng {
         match self {
-            Identity::Spiffe { trust_domain, .. } => trust_domain.clone(),
+            Identity::Spiffe { trust_domain, .. } => trust_domain,
+        }
+    }
+
+    pub fn namespace(&self) -> &Strng {
+        match self {
+            Identity::Spiffe { namespace, .. } => namespace,
+        }
+    }
+
+    pub fn service_account(&self) -> &Strng {
+        match self {
+            Identity::Spiffe {
+                service_account, ..
+            } => service_account,
         }
     }
 }

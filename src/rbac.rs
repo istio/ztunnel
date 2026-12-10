@@ -93,9 +93,7 @@ impl Authorization {
         let ns = conn
             .src_identity
             .as_ref()
-            .map(|i| match i {
-                Identity::Spiffe { namespace, .. } => namespace.to_owned(), // may be more clear if we use to_owned() to denote change from borrowed to owned
-            })
+            .map(|i| i.namespace().clone())
             .unwrap_or_default();
         if self.rules.is_empty() {
             trace!(matches = false, "empty rules");
@@ -293,11 +291,9 @@ pub struct ServiceAccountMatch {
 impl ServiceAccountMatch {
     pub fn matches(&self, check: &Option<&Identity>) -> bool {
         match check {
-            Some(Identity::Spiffe {
-                trust_domain: _,
-                namespace,
-                service_account,
-            }) => namespace == &self.namespace && service_account == &self.service_account,
+            Some(id) => {
+                id.namespace() == &self.namespace && id.service_account() == &self.service_account
+            }
             // No identity at all, this does not match
             None => false,
         }
