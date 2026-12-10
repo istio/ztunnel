@@ -13,6 +13,9 @@
 // limitations under the License.
 
 use std::io::{Error, ErrorKind};
+use std::time::Duration;
+
+pub const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 pub fn is_runtime_shutdown(e: &Error) -> bool {
     if e.kind() == ErrorKind::Other
@@ -21,4 +24,19 @@ pub fn is_runtime_shutdown(e: &Error) -> bool {
         return true;
     }
     false
+}
+
+pub fn is_connection_error(e: &Error) -> bool {
+    use ErrorKind::*;
+    matches!(
+        e.kind(),
+        ConnectionAborted | ConnectionReset | ConnectionRefused
+    )
+}
+
+/// Pause after a failed accept so persistent errors (e.g. EMFILE) don't spin the loop.
+pub async fn accept_error_backoff(e: &Error) {
+    if !is_connection_error(e) {
+        tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+    }
 }
