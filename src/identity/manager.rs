@@ -152,6 +152,26 @@ impl Default for Identity {
 #[async_trait]
 pub trait CaClientTrait: Send + Sync {
     async fn fetch_certificate(&self, key: &CacheKey) -> Result<tls::WorkloadCertificate, Error>;
+
+    /// Releases what the client holds for a key that the [`SecretManager`] no longer manages, such
+    /// as a stream that pushes certificates. The worker never calls it while a fetch of the key
+    /// runs, but can call it more than once for a key, or for a key that the client never fetched.
+    /// The worker does not call it at shutdown. It runs on the worker, so it must not block. The
+    /// default does nothing.
+    fn forget(&self, _key: &CacheKey) {}
+
+    /// Returns true if the issuer decides when to rotate a certificate. The client then asks for a
+    /// fetch with a [`Refresher`] when it has a new one, so the worker does not fetch at half of
+    /// the lifetime. After a successful fetch, the worker fetches again by itself only at the
+    /// expiry, as a fallback. After a failed fetch, it tries again with the usual backoff.
+    ///
+    /// For such a client, `fetch_certificate` must return the newest certificate when it
+    /// completes, because a [`Refresher`] request for a key with a fetch in flight is folded into
+    /// that fetch. It must return an error instead of an expired certificate. The default is
+    /// false.
+    fn issuer_rotates(&self) -> bool {
+        false
+    }
 }
 
 /// Cache key for [`SecretManager`].
@@ -432,6 +452,7 @@ impl Worker {
                         match processing.get(&key) {
                             None => {
                                 pending.remove(&key);
+                                self.client.forget(&key);
                             },
                             Some(Fetch::Processing) => {
                                 processing.insert(key, Fetch::Forgetting);
@@ -447,7 +468,14 @@ impl Worker {
                     tracing::trace!(id = %key, "fetch complete");
                     match processing.remove(&key) {
                         Some(Fetch::Processing) => (),
-                        Some(Fetch::Forgetting) => continue 'main,
+                        Some(Fetch::Forgetting) => {
+                            // The key is managed again if its Fetch request did not reach the
+                            // worker yet. Then the client keeps its state.
+                            if !self.has_key(&key).await {
+                                self.client.forget(&key);
+                            }
+                            continue 'main;
+                        },
                         None => unreachable!("processing should represent all fetches"),
                     }
                     let (state, refresh_at) = match res {
@@ -517,7 +545,14 @@ impl Worker {
                             // Reset (pop and drop) the backoff on success.
                             pending_backoffs_by_key.remove(&key);
                             let certs: tls::WorkloadCertificate = certs; // Type annotation.
-                            let refresh_at = self.time_conv.system_time_to_instant(certs.refresh_at());
+                            // When the issuer rotates the certificate, the client asks for a
+                            // fetch. The fetch at the expiry is only a fallback.
+                            let refresh_at = if self.client.issuer_rotates() {
+                                certs.cert.expiration().not_after
+                            } else {
+                                certs.refresh_at()
+                            };
+                            let refresh_at = self.time_conv.system_time_to_instant(refresh_at);
                             let refresh_at = if let Some(t) = refresh_at {
                                 t.into()
                             } else {
@@ -631,6 +666,27 @@ enum Request {
     Forget(CacheKey),
 }
 
+/// Asks the [`SecretManager`] to fetch a key now, for example after the issuer pushes a new
+/// certificate. The SecretManager ignores a key that it no longer manages. A request for a key
+/// with a fetch in flight is folded into that fetch.
+///
+/// It holds a weak sender, so a client that keeps it does not keep the SecretManager worker
+/// running after the SecretManager is dropped.
+#[derive(Clone)]
+pub struct Refresher(mpsc::WeakSender<Request>);
+
+impl Refresher {
+    pub async fn refresh(&self, key: CacheKey) {
+        // The upgrade fails only after the SecretManager is dropped. Then there is nothing to
+        // refresh.
+        if let Some(requests) = self.0.upgrade() {
+            let _ = requests
+                .send(Request::Fetch(key, Priority::Background))
+                .await;
+        }
+    }
+}
+
 pub struct SecretManagerConfig {
     time_conv: crate::time::Converter,
     concurrency: u16,
@@ -653,9 +709,10 @@ fn push_increase<TKey: Hash + Eq, TPriority: Ord>(
 #[derive(Clone)]
 pub struct SecretManager {
     worker: Arc<Worker>,
-    // Channel to which worker requests are sent. A Fetch key must have an entry in the
-    // worker's certs map, which is where the result is read from. A Forget key was
-    // already removed from the map; the worker re-checks the map to confirm.
+    // Channel to which worker requests are sent. A Fetch key needs an entry in the worker's
+    // certs map, which is where the result is read from; the worker ignores a Fetch without
+    // one, such as a Refresher request for a forgotten key. A Forget key was already removed
+    // from the map; the worker re-checks the map to confirm.
     requests: mpsc::Sender<Request>,
 }
 
@@ -686,6 +743,7 @@ impl SecretManager {
     pub fn new_with_client<C: 'static + CaClientTrait>(client: C) -> Self {
         Self::new_internal(
             Box::new(client),
+            mpsc::channel(10),
             SecretManagerConfig {
                 time_conv: crate::time::Converter::new(),
                 concurrency: 8,
@@ -695,11 +753,12 @@ impl SecretManager {
         .0
     }
 
+    // Takes the request channel, so that a client can get a [`Refresher`] for it first.
     fn new_internal(
         client: Box<dyn CaClientTrait>,
+        (tx, rx): (mpsc::Sender<Request>, mpsc::Receiver<Request>),
         cfg: SecretManagerConfig,
     ) -> (Self, tokio::task::JoinHandle<()>) {
-        let (tx, rx) = mpsc::channel(10);
         let (worker, handle) = Worker::new(client, rx, cfg);
         (
             Self {
@@ -924,6 +983,7 @@ pub mod mock {
         Arc::new(
             SecretManager::new_internal(
                 Box::new(client),
+                tokio::sync::mpsc::channel(10),
                 super::SecretManagerConfig {
                     time_conv,
                     concurrency: 2,
@@ -1061,6 +1121,7 @@ mod tests {
         secret_manager: Arc<SecretManager>,
         caclient: MockCaClient,
         worker: tokio::task::JoinHandle<()>,
+        refresher: Refresher,
     }
 
     impl Test {
@@ -1093,8 +1154,11 @@ mod tests {
             fetch_latency: SEC,
             cert_lifetime: 2 * CERT_HALFLIFE,
         });
+        let requests = mpsc::channel(10);
+        let refresher = Refresher(requests.0.downgrade());
         let (secret_manager, worker) = SecretManager::new_internal(
             Box::new(caclient.clone()),
+            requests,
             SecretManagerConfig {
                 time_conv,
                 concurrency,
@@ -1105,6 +1169,7 @@ mod tests {
             worker,
             caclient,
             secret_manager: Arc::new(secret_manager),
+            refresher,
         }
     }
 
@@ -1334,6 +1399,330 @@ mod tests {
 
         assert_eq!(test.secret_manager.cache_len().await, 0);
         test.tear_down().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_forget_releases_client_state() {
+        let test = setup(1);
+        let caclient = test.caclient.clone();
+        let id = identity("test");
+        test.secret_manager.fetch_certificate(&id).await.unwrap();
+        test.secret_manager.forget_certificate(&id).await;
+        test.tear_down().await;
+        assert_eq!(caclient.forgets(), vec![CacheKey::Identity(id)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_forget_during_fetch_releases_client_state_after_the_fetch() {
+        let test = setup(1);
+        let start = Instant::now();
+        let id = identity("test");
+        let sm = test.secret_manager.clone();
+        let fetch_id = id.clone();
+        let fetch = tokio::spawn(async move { sm.fetch_certificate(&fetch_id).await });
+        // Proceed the fetch till it blocks waiting for the worker.
+        tokio::time::sleep_until(start + NANOSEC).await;
+        test.secret_manager.forget_certificate(&id).await;
+        assert_matches!(fetch.await.unwrap(), Err(Error::Forgotten));
+
+        // The fetch takes a second, and the client keeps its state until the fetch ends.
+        tokio::time::sleep_until(start + SEC / 2).await;
+        assert_eq!(test.caclient.forgets(), vec![]);
+        tokio::time::sleep_until(start + 2 * SEC).await;
+        assert_eq!(test.caclient.forgets(), vec![CacheKey::Identity(id)]);
+        test.tear_down().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_forget_then_fetch_keeps_client_state() {
+        let test = setup(1);
+        let id = identity("test");
+        test.secret_manager.fetch_certificate(&id).await.unwrap();
+        // The worker reads the forget request after the key is managed again, so the client
+        // keeps its state.
+        test.secret_manager.forget_certificate(&id).await;
+        test.secret_manager.fetch_certificate(&id).await.unwrap();
+        assert_eq!(test.caclient.forgets(), vec![]);
+        test.tear_down().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_forget_during_fetch_then_fetch_keeps_client_state() {
+        let test = setup(1);
+        let start = Instant::now();
+        let id = identity("test");
+        let key = CacheKey::Identity(id.clone());
+        let sm = test.secret_manager.clone();
+        let fetch_id = id.clone();
+        let fetch = tokio::spawn(async move { sm.fetch_certificate(&fetch_id).await });
+        // Proceed the fetch till it blocks waiting for the worker.
+        tokio::time::sleep_until(start + NANOSEC).await;
+        test.secret_manager.forget_certificate(&id).await;
+        assert_matches!(fetch.await.unwrap(), Err(Error::Forgotten));
+
+        // fetch_certificate adds the key to the map before it sends the Fetch request. Add only
+        // the key here, so that the client fetch ends before the request reaches the worker.
+        let (tx, rx) = watch::channel(CertState::Initializing(Priority::Background));
+        test.secret_manager.worker.certs.lock().await.insert(
+            key.clone(),
+            CertChannel {
+                rx,
+                tx,
+                expiry_metric: None,
+            },
+        );
+
+        // The client fetch ends at 1s. The key is managed again, so the client keeps its state.
+        tokio::time::sleep_until(start + 2 * SEC).await;
+        assert_eq!(test.caclient.forgets(), vec![]);
+
+        // The Fetch request reaches the worker, and the worker fetches the key again.
+        test.refresher.refresh(key.clone()).await;
+        test.secret_manager.fetch_certificate(&id).await.unwrap();
+        assert_eq!(test.caclient.fetches().await, vec![key.clone(), key]);
+        assert_eq!(test.caclient.forgets(), vec![]);
+        test.tear_down().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_refresher_fetches_now() {
+        let test = setup(1);
+        let start = Instant::now();
+        let key = CacheKey::Identity(identity("test"));
+        test.secret_manager
+            .fetch_certificate(&identity("test"))
+            .await
+            .unwrap();
+        test.refresher.refresh(key.clone()).await;
+        // The SecretManager does not manage this key, so it does not fetch it.
+        test.refresher
+            .refresh(CacheKey::Identity(identity("other")))
+            .await;
+
+        // Without the refresh, the next fetch is at half of the certificate lifetime. Each fetch
+        // takes a second, so a fetch of the other key ends before this check.
+        tokio::time::sleep_until(start + 5 * SEC).await;
+        assert_eq!(test.caclient.fetches().await, vec![key.clone(), key]);
+        test.tear_down().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_refresh_during_fetch_is_folded_into_it() {
+        let test = setup(1);
+        let start = Instant::now();
+        let id = identity("test");
+        let sm = test.secret_manager.clone();
+        let fetch_id = id.clone();
+        let fetch = tokio::spawn(async move { sm.fetch_certificate(&fetch_id).await });
+        // The fetch takes a second. Refresh in the middle of it.
+        tokio::time::sleep_until(start + SEC / 2).await;
+        test.refresher.refresh(CacheKey::Identity(id.clone())).await;
+        fetch.await.unwrap().unwrap();
+
+        tokio::time::sleep_until(start + 5 * SEC).await;
+        assert_eq!(test.caclient.fetches().await, vec![CacheKey::Identity(id)]);
+        test.tear_down().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_refresher_does_not_keep_the_worker_alive() {
+        let test = setup(1);
+        let refresher = test.refresher.clone();
+        let worker = test.into_worker();
+        tokio::time::timeout(SEC, worker)
+            .await
+            .expect("the worker stops when the SecretManager is dropped")
+            .unwrap();
+        // After the SecretManager is dropped, a refresh does nothing.
+        refresher
+            .refresh(CacheKey::Identity(identity("test")))
+            .await;
+    }
+
+    // A client whose issuer decides when to rotate a certificate, like a client that receives
+    // pushed certificates. A fetch returns the newest certificate, which has the validity in
+    // `validity`, or an error if that certificate is expired.
+    #[derive(Clone)]
+    struct IssuerRotatedClient {
+        time_conv: crate::time::Converter,
+        validity: Arc<std::sync::Mutex<(SystemTime, SystemTime)>>,
+        // With a paused clock, this must not be zero. If it is zero, a fetch loop does not let
+        // the clock advance, and the test does not end.
+        fetch_latency: Duration,
+        // The start time of each fetch.
+        fetches: Arc<std::sync::Mutex<Vec<Instant>>>,
+    }
+
+    impl IssuerRotatedClient {
+        // Waits until fetch number `n` starts, and returns its start time.
+        async fn wait_for_fetch(&self, n: usize) -> Instant {
+            let deadline = Instant::now() + 10 * SEC;
+            loop {
+                if let Some(t) = self.fetches.lock().unwrap().get(n - 1) {
+                    return *t;
+                }
+                assert!(Instant::now() < deadline, "no fetch {n} after 10 seconds");
+                tokio::time::sleep(MILLISEC).await;
+            }
+        }
+    }
+
+    #[async_trait]
+    impl CaClientTrait for IssuerRotatedClient {
+        async fn fetch_certificate(
+            &self,
+            key: &CacheKey,
+        ) -> Result<tls::WorkloadCertificate, Error> {
+            self.fetches.lock().unwrap().push(Instant::now());
+            if self.fetch_latency != Duration::ZERO {
+                tokio::time::sleep(self.fetch_latency).await;
+            }
+            let (not_before, not_after) = *self.validity.lock().unwrap();
+            let now = self
+                .time_conv
+                .instant_to_system_time(Instant::now().into())
+                .unwrap();
+            if now >= not_after {
+                return Err(Error::Spiffe("the certificate is expired".into()));
+            }
+            Ok(tls::mock::generate_test_certs_at(
+                &key.identity().clone().into(),
+                not_before,
+                not_after,
+                None,
+            ))
+        }
+
+        fn issuer_rotates(&self) -> bool {
+            true
+        }
+    }
+
+    fn setup_issuer_rotated(
+        time_conv: crate::time::Converter,
+        validity: (SystemTime, SystemTime),
+        fetch_latency: Duration,
+    ) -> (
+        IssuerRotatedClient,
+        SecretManager,
+        Refresher,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let client = IssuerRotatedClient {
+            time_conv: time_conv.clone(),
+            validity: Arc::new(std::sync::Mutex::new(validity)),
+            fetch_latency,
+            fetches: Default::default(),
+        };
+        let requests = mpsc::channel(10);
+        let refresher = Refresher(requests.0.downgrade());
+        let (secret_manager, worker) = SecretManager::new_internal(
+            Box::new(client.clone()),
+            requests,
+            SecretManagerConfig {
+                time_conv,
+                concurrency: 1,
+                metrics: Arc::new(IdentityMetrics::default()),
+            },
+        );
+        (client, secret_manager, refresher, worker)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_issuer_rotated_certificate_is_fetched_again_only_at_expiry() {
+        let time_conv = crate::time::Converter::new();
+        let start = Instant::now();
+        let now = time_conv.instant_to_system_time(start.into()).unwrap();
+        let expiry = start + 20 * SEC;
+        // Half of the lifetime passed 30 seconds ago.
+        let (client, secret_manager, _refresher, worker) =
+            setup_issuer_rotated(time_conv, (now - 80 * SEC, now + 20 * SEC), SEC);
+        let id = identity("test");
+        secret_manager.fetch_certificate(&id).await.unwrap();
+
+        // The issuer rotates the certificate, but the client does not ask for a fetch.
+        tokio::time::sleep_until(start + 10 * SEC).await;
+        *client.validity.lock().unwrap() = (now + 10 * SEC, now + 110 * SEC);
+
+        // The worker does not fetch at half of the lifetime. It fetches at the expiry.
+        tokio::time::sleep_until(expiry - MILLISEC).await;
+        assert_eq!(client.fetches.lock().unwrap().len(), 1);
+        tokio::time::sleep_until(expiry + 2 * SEC).await;
+        let times = client.fetches.lock().unwrap().clone();
+        assert_eq!(times.len(), 2);
+        assert!(times[1] >= expiry && times[1] < expiry + 10 * MILLISEC);
+        let cert = secret_manager.fetch_certificate(&id).await.unwrap();
+        assert_eq!(cert.cert.expiration().not_after, now + 110 * SEC);
+
+        // The new certificate is at half of its lifetime at 60s, and it expires at 110s.
+        tokio::time::sleep_until(start + 109 * SEC).await;
+        assert_eq!(client.fetches.lock().unwrap().len(), 2);
+        drop(secret_manager);
+        worker.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_refresh_gets_a_rotated_certificate_now() {
+        let time_conv = crate::time::Converter::new();
+        let start = Instant::now();
+        let now = time_conv.instant_to_system_time(start.into()).unwrap();
+        let (client, secret_manager, refresher, worker) =
+            setup_issuer_rotated(time_conv, (now - 80 * SEC, now + 20 * SEC), SEC);
+        let id = identity("test");
+        secret_manager.fetch_certificate(&id).await.unwrap();
+
+        // The issuer rotates the certificate, and the client asks for a fetch.
+        tokio::time::sleep_until(start + 5 * SEC).await;
+        *client.validity.lock().unwrap() = (now + 5 * SEC, now + 105 * SEC);
+        refresher.refresh(CacheKey::Identity(id.clone())).await;
+        tokio::time::sleep_until(start + 7 * SEC).await;
+        let cert = secret_manager.fetch_certificate(&id).await.unwrap();
+        assert_eq!(cert.cert.expiration().not_after, now + 105 * SEC);
+
+        // The next fetch is at the expiry of the new certificate, not of the old one (20s).
+        tokio::time::sleep_until(start + 104 * SEC).await;
+        assert_eq!(client.fetches.lock().unwrap().len(), 2);
+        drop(secret_manager);
+        worker.await.unwrap();
+    }
+
+    // This test uses the real clock. After a failed fetch, the worker reads the real clock to
+    // find if the certificate that it holds is still valid.
+    #[tokio::test]
+    async fn test_issuer_rotated_certificate_recovers_after_expiry() {
+        let time_conv = crate::time::Converter::new();
+        let start = Instant::now();
+        let now = time_conv.instant_to_system_time(start.into()).unwrap();
+        let expiry = start + SEC / 2;
+        let (client, secret_manager, refresher, worker) =
+            setup_issuer_rotated(time_conv.clone(), (now, now + SEC / 2), Duration::ZERO);
+        let id = identity("test");
+        secret_manager.fetch_certificate(&id).await.unwrap();
+
+        // The issuer does not rotate the certificate, so the fetch at the expiry fails. The
+        // worker tries again after the first failure backoff, which is 0.8s to 1.2s.
+        let retry = client.wait_for_fetch(3).await;
+        let failed = client.fetches.lock().unwrap()[1];
+        assert!(failed >= expiry);
+        assert!(retry - failed >= 800 * MILLISEC);
+        assert_matches!(
+            secret_manager.fetch_certificate(&id).await,
+            Err(Error::Spiffe(_))
+        );
+
+        // The issuer rotates the certificate, and the client asks for a fetch. The second
+        // failure backoff is 1.6s or more, so only the refresh can cause a fetch before that.
+        let now = time_conv
+            .instant_to_system_time(Instant::now().into())
+            .unwrap();
+        *client.validity.lock().unwrap() = (now, now + 100 * SEC);
+        refresher.refresh(CacheKey::Identity(id.clone())).await;
+        let refreshed = client.wait_for_fetch(4).await;
+        assert!(refreshed - retry < 1600 * MILLISEC);
+        let cert = secret_manager.fetch_certificate(&id).await.unwrap();
+        assert_eq!(cert.cert.expiration().not_after, now + 100 * SEC);
+        drop(secret_manager);
+        worker.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
