@@ -27,6 +27,9 @@ updates:
       - dependency-name: "h2"
         versions: [">= 0.4.16"]
     target-branch: "release-1.32"
+    commit-message:
+      # Trailing space prevents Dependabot from appending a colon after the bracket.
+      prefix: "[release-1.32] "
     groups:
       all-dependencies:
         patterns:
@@ -44,6 +47,9 @@ updates:
       - dependency-name: "h2"
         versions: [">= 0.4.16"]
     target-branch: "release-1.31"
+    commit-message:
+      # Trailing space prevents Dependabot from appending a colon after the bracket.
+      prefix: "[release-1.31] "
     groups:
       all-dependencies:
         patterns:
@@ -61,6 +67,9 @@ updates:
       - dependency-name: "h2"
         versions: [">= 0.4.16"]
     target-branch: "release-1.30"
+    commit-message:
+      # Trailing space prevents Dependabot from appending a colon after the bracket.
+      prefix: "[release-1.30] "
     groups:
       all-dependencies:
         patterns:
