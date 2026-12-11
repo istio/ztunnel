@@ -97,6 +97,10 @@ const UNSTABLE_ENABLE_SOCKS5: &str = "UNSTABLE_ENABLE_SOCKS5";
 
 const CRL_PATH: &str = "CRL_PATH";
 
+/// Placeholder substituted for config values that may carry credentials. Matches the
+/// wording istiod uses so redacted output looks the same across the control plane.
+pub const REDACTED: &str = "[redacted]";
+
 const DEFAULT_WORKER_THREADS: u16 = 2;
 // Fraction of the node's logical cores used for worker threads when no explicit CPU limit is set.
 const DEFAULT_WORKER_THREAD_CPU_FRACTION: f64 = 0.25;
@@ -192,19 +196,9 @@ impl serde::Serialize for MetadataVector {
         let mut seq: <S as serde::Serializer>::SerializeSeq =
             serializer.serialize_seq(Some(self.vec.len()))?;
 
-        for (k, v) in &self.vec {
-            let serialized_key = k.to_string();
-
-            match v.to_str() {
-                Ok(serialized_val) => {
-                    seq.serialize_element(&(serialized_key, serialized_val))?;
-                }
-                Err(_) => {
-                    return Err(serde::ser::Error::custom(
-                        "failed to serialize metadata value",
-                    ));
-                }
-            }
+        // Values may carry credentials for the XDS server or CA, so only the keys are exposed.
+        for (k, _) in &self.vec {
+            seq.serialize_element(&(k.to_string(), REDACTED))?;
         }
         seq.end()
     }
@@ -1339,6 +1333,18 @@ pub mod tests {
         assert!(validate_metrics_eviction_ttl(Duration::ZERO).is_ok());
         assert!(validate_metrics_eviction_ttl(MIN_METRICS_EVICTION_TTL).is_ok());
         assert!(validate_metrics_eviction_ttl(Duration::from_millis(500)).is_err());
+    }
+
+    #[test]
+    fn metadata_vector_serialization_redacts_values() {
+        let metadata = MetadataVector {
+            vec: vec![(
+                AsciiMetadataKey::from_static("authorization"),
+                AsciiMetadataValue::from_static("Bearer secret-token"),
+            )],
+        };
+        let out = serde_json::to_string(&metadata).unwrap();
+        assert_eq!(out, r#"[["authorization","[redacted]"]]"#);
     }
 
     #[test]
