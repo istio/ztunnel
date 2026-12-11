@@ -886,6 +886,15 @@ impl OutboundConnection {
             // Workload doesn't have a waypoint; send directly
         }
 
+        // A workload that accepts only legacy istio mTLS (a sidecar without HBONE) cannot be
+        // reached directly: ztunnel does not originate legacy istio mTLS, and sending plain TCP
+        // would silently bypass the destination's security policy.
+        if us.workload.protocol == InboundProtocol::LegacyIstioMtls {
+            return Err(Error::UnsupportedLegacyIstioMtls(Box::new(
+                (*us.workload).clone(),
+            )));
+        }
+
         let selected_workload_ip = us
             .selected_workload_ip
             .ok_or_else(|| Error::NoValidDestination(Box::new((*us.workload).clone())))?;
@@ -893,7 +902,7 @@ impl OutboundConnection {
         // only change the port if we're sending HBONE
         let actual_destination = match us.workload.protocol {
             InboundProtocol::HBONE => SocketAddr::from((selected_workload_ip, self.hbone_port)),
-            InboundProtocol::TCP => us
+            InboundProtocol::TCP | InboundProtocol::LegacyIstioMtls => us
                 .workload_socket_addr()
                 .ok_or_else(|| Error::NoValidDestination(Box::new((*us.workload).clone())))?,
         };
@@ -902,7 +911,7 @@ impl OutboundConnection {
                 us.workload_socket_addr()
                     .ok_or_else(|| Error::NoValidDestination(Box::new((*us.workload).clone())))?,
             )),
-            InboundProtocol::TCP => None,
+            InboundProtocol::TCP | InboundProtocol::LegacyIstioMtls => None,
         };
 
         // For case no waypoint for both side and direct to remote node proxy
@@ -1576,6 +1585,26 @@ mod tests {
                 hbone_destination: "",
                 destination: "127.0.0.2:80",
             }),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn select_next_hop_known_dest_legacy_mtls_refused() {
+        // A workload that accepts only legacy istio mTLS must be refused, not sent plaintext.
+        run_select_next_hop(
+            "127.0.0.1",
+            "127.0.0.2:80",
+            XdsAddressType::Workload(XdsWorkload {
+                uid: "cluster1//v1/Pod/ns/test-legacy-mtls".to_string(),
+                name: "test-legacy-mtls".to_string(),
+                namespace: "ns".to_string(),
+                addresses: vec![Bytes::copy_from_slice(&[127, 0, 0, 2])],
+                tunnel_protocol: XdsProtocol::LegacyIstioMtls as i32,
+                node: "remote-node".to_string(),
+                ..Default::default()
+            }),
+            None,
         )
         .await;
     }

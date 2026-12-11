@@ -478,6 +478,11 @@ pub enum Error {
     #[error("no valid routing destination for workload: {0}")]
     NoValidDestination(Box<Workload>),
 
+    #[error(
+        "workload {0} accepts only legacy istio mTLS, which ztunnel cannot send; refusing to send plaintext"
+    )]
+    UnsupportedLegacyIstioMtls(Box<Workload>),
+
     #[error("no healthy upstream: {0}")]
     NoHealthyUpstream(SocketAddr),
 

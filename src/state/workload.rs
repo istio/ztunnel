@@ -62,6 +62,11 @@ pub enum InboundProtocol {
     #[default]
     TCP,
     HBONE,
+    /// The workload accepts only legacy istio mTLS (a sidecar without HBONE support). Ztunnel
+    /// cannot originate legacy istio mTLS; direct sends to such workloads are refused instead of
+    /// silently falling back to plaintext. Rejecting the workload at conversion time would be
+    /// worse: an unknown destination is forwarded as passthrough plaintext.
+    LegacyIstioMtls,
 }
 
 impl TryFrom<xds::istio::workload::TunnelProtocol> for InboundProtocol {
@@ -71,9 +76,9 @@ impl TryFrom<xds::istio::workload::TunnelProtocol> for InboundProtocol {
         match value {
             xds::istio::workload::TunnelProtocol::Hbone => Ok(InboundProtocol::HBONE),
             xds::istio::workload::TunnelProtocol::None => Ok(InboundProtocol::TCP),
-            xds::istio::workload::TunnelProtocol::LegacyIstioMtls => Err(WorkloadError::EnumParse(
-                "unsupported tunnel protocol: legacy istio mtls".to_string(),
-            )),
+            xds::istio::workload::TunnelProtocol::LegacyIstioMtls => {
+                Ok(InboundProtocol::LegacyIstioMtls)
+            }
         }
     }
 }
@@ -105,6 +110,10 @@ impl From<InboundProtocol> for OutboundProtocol {
         match value {
             InboundProtocol::HBONE => OutboundProtocol::HBONE,
             InboundProtocol::TCP => OutboundProtocol::TCP,
+            // Never sent: build_request refuses LegacyIstioMtls workloads before converting.
+            // TCP here keeps the conversion total without inventing an outbound protocol
+            // ztunnel cannot speak.
+            InboundProtocol::LegacyIstioMtls => OutboundProtocol::TCP,
         }
     }
 }
