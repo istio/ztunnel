@@ -1008,6 +1008,16 @@ mod tests {
         "hboneMtlsPort": 15008
       }"#
         ));
+        // mesh TLS settings are surfaced, and cipherSuites lists what is actually in effect
+        // rather than the raw MESH_CIPHER_SUITES value.
+        assert!(resp_str.contains(r#""meshTls""#), "{resp_str}");
+        assert!(resp_str.contains(r#""cryptoProvider""#), "{resp_str}");
+        assert!(resp_str.contains(r#""tls12Enabled""#), "{resp_str}");
+        let in_effect = crate::tls::cipher_suites();
+        assert!(!in_effect.is_empty());
+        for name in in_effect {
+            assert!(resp_str.contains(name), "{name} missing from {resp_str}");
+        }
     }
 
     #[test]

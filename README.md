@@ -41,7 +41,53 @@ Rustls has support for plugging in various crypto providers to meet various need
 | [boring](https://github.com/cloudflare/boring)     | `--features tls-boring --no-default-features`  |
 | [openssl](https://github.com/tofay/rustls-openssl) | `--features tls-openssl --no-default-features` |
 
-In all options, only TLS 1.3 with cipher suites `TLS13_AES_256_GCM_SHA384` and `TLS13_AES_128_GCM_SHA256` is used.
+In all options, only TLS 1.3 with cipher suites `TLS13_AES_256_GCM_SHA384` and `TLS13_AES_128_GCM_SHA256` is used by default.
+
+#### Cipher suite configuration
+
+The cipher suites can be selected and ordered at startup with the `MESH_CIPHER_SUITES` environment variable.
+The value is a comma-separated list of TLS 1.3 cipher suite names (case-sensitive, whitespace around names is trimmed):
+
+```shell
+MESH_CIPHER_SUITES=TLS_AES_256_GCM_SHA384
+```
+
+Accepted names:
+
+| Name | Suite | Default |
+|------|-------|---------|
+| `TLS_AES_256_GCM_SHA384` | AES-256-GCM with SHA-384 | yes |
+| `TLS_AES_128_GCM_SHA256` | AES-128-GCM with SHA-256 | yes |
+| `TLS_CHACHA20_POLY1305_SHA256` | ChaCha20-Poly1305 with SHA-256 (not with `boring`) | no |
+
+When set, the specified suites **replace** the defaults entirely. Input order is preserved and is used as
+ztunnel's preference when it acts as the TLS client; as a server, ztunnel follows the client's preference.
+Unrecognized names are logged as warnings and skipped. If all names are unrecognized, the defaults are used.
+
+When at least one valid suite is configured, only TLS 1.3 is used, even if `TLS12_ENABLED=true` (a warning is logged).
+
+The setting applies to all TLS connections made by ztunnel: inbound and outbound HBONE, and the control plane connection to istiod.
+
+With the `boring` provider, the suites are selected from the FIPS provider's own suite list, so FIPS suites can be
+removed or reordered but never added; `TLS_CHACHA20_POLY1305_SHA256` is not accepted.
+
+All ztunnel instances in a mesh should use the same value; instances without a suite in common cannot connect to each other.
+Change the value in steps that always leave every pair of instances one suite in common, and let each step finish rolling
+out before starting the next.
+
+Note that instances which predate this feature ignore `MESH_CIPHER_SUITES` entirely and always offer the two default
+suites, so the first intermediate value has to include those. Moving a mesh that has never set the variable to
+`TLS_AES_128_GCM_SHA256` alone takes three steps:
+
+| Step | Value | Why |
+|------|-------|-----|
+| 1 | *(unset)* | Roll out a ztunnel that reads the variable, still on the defaults. |
+| 2 | `TLS_AES_256_GCM_SHA384,TLS_AES_128_GCM_SHA256` | Instances not yet restarted offer the defaults, so the value must contain them. |
+| 3 | `TLS_AES_128_GCM_SHA256` | Every instance now offers this suite, so narrowing to it is safe. |
+
+Once every instance reads the variable, later changes need only the middle step: old suites plus new, then new alone.
+
+The suites in effect are visible, by the same names, in the `/config_dump` admin endpoint under `meshTls.cipherSuites`.
 
 #### `boring` FIPS
 
