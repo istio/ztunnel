@@ -261,6 +261,8 @@ pub mod mock {
     pub struct CaClient {
         cfg: ClientConfig,
         state: Arc<RwLock<ClientState>>,
+        // A std Mutex, because CaClientTrait::forget is not async.
+        forgets: Arc<std::sync::Mutex<Vec<CacheKey>>>,
     }
 
     impl CaClient {
@@ -268,7 +270,13 @@ pub mod mock {
             CaClient {
                 cfg,
                 state: Default::default(),
+                forgets: Default::default(),
             }
+        }
+
+        // Returns a list of forget calls, in the order they happened.
+        pub fn forgets(&self) -> Vec<CacheKey> {
+            self.forgets.lock().unwrap().clone()
         }
 
         pub fn cert_lifetime(&self) -> Duration {
@@ -339,6 +347,10 @@ pub mod mock {
             key: &CacheKey,
         ) -> Result<tls::WorkloadCertificate, Error> {
             self.fetch_certificate(key).await
+        }
+
+        fn forget(&self, key: &CacheKey) {
+            self.forgets.lock().unwrap().push(key.clone());
         }
     }
 }
