@@ -41,6 +41,7 @@ use crate::baggage::{self, Baggage};
 use crate::drain::DrainWatcher;
 use crate::drain::run_with_drain;
 use crate::proxy::h2::{H2Stream, TeardownCause, client::WorkloadKey};
+use crate::proxy::pool::OnGoaway;
 use crate::state::service::{LoadBalancerMode, Service, ServiceDescription};
 use crate::state::workload::OutboundProtocol;
 use crate::state::workload::{InboundProtocol, NetworkAddress, Workload, address::Address};
@@ -171,6 +172,18 @@ pub(super) struct OutboundConnection {
     pub(super) hbone_port: u16,
 }
 
+fn drain_retry_reason(steering: bool, e: &Error) -> Option<metrics::DrainRetryReason> {
+    if !steering {
+        None
+    } else if e.is_unprocessed_goaway() {
+        Some(metrics::DrainRetryReason::goaway)
+    } else if e.is_draining_refusal() {
+        Some(metrics::DrainRetryReason::draining_response)
+    } else {
+        None
+    }
+}
+
 impl OutboundConnection {
     async fn proxy(&mut self, source_stream: TcpStream) {
         let peer = match source_stream.peer_addr() {
@@ -198,7 +211,7 @@ impl OutboundConnection {
                 | Error::H2(_)
                 | Error::HandshakeTimeout(_)
                 | Error::MaybeHBONENetworkPolicyError(_)
-        ) || matches!(err, Error::HttpStatus(status) if status.is_server_error())
+        ) || matches!(err, Error::HttpStatus(status) | Error::DrainingHttpStatus(status) if status.is_server_error())
     }
 
     /// Minimum budget for a useful connection attempt.
@@ -236,15 +249,36 @@ impl OutboundConnection {
         let max_backoff = self.pi.cfg.outbound_connect_max_backoff;
         let mut backoff = self.pi.cfg.outbound_connect_base_backoff.min(max_backoff);
         let mut retries = 0;
-        let mut deprioritized = DeprioritizedEndpoints::default();
+        // A CONNECT a draining peer refused gets one immediate retry elsewhere that does not count
+        // against `max_retries`.
+        let mut drain_retried = false;
+        let mut deprioritized = if self.pi.cfg.enable_hbone_goaway_steering {
+            self.pi.state.draining_endpoints()
+        } else {
+            Default::default()
+        };
         let mut last_attempt: Option<Box<ConnectionResultBuilder>> = None;
+        let attempts_retried = |retries: usize, drain_retried: bool| {
+            u32::try_from(retries + usize::from(drain_retried)).unwrap_or(u32::MAX)
+        };
         loop {
             let req = match Box::pin(self.select_next_hop(&resolved, &deprioritized)).await {
-                Ok(req) => Box::new(req),
+                Ok(req) => {
+                    // Selection only falls back to a workload marked draining when nothing else
+                    // can serve the connection.
+                    if req
+                        .actual_destination_workload
+                        .as_ref()
+                        .is_some_and(|wl| deprioritized.is_draining(&wl.uid))
+                    {
+                        self.pi.metrics.draining_endpoint_selections.inc();
+                    }
+                    Box::new(req)
+                }
                 Err(err) => {
                     match last_attempt {
                         Some(builder) => builder
-                            .with_retries(u32::try_from(retries).unwrap_or(u32::MAX))
+                            .with_retries(attempts_retried(retries, drain_retried))
                             .build()
                             .record(Err(err)),
                         None => {
@@ -273,19 +307,32 @@ impl OutboundConnection {
                     Self::conn_metrics_from_request(&req),
                     metrics,
                 )
-                .with_retries(u32::try_from(retries).unwrap_or(u32::MAX)),
+                .with_retries(attempts_retried(retries, drain_retried)),
             );
 
             debug_assert!(retries <= max_retries);
             let connect_timeout = Some(Self::adjust_timeout(deadline, max_retries - retries));
+            // Only fail on a pooled connection's GOAWAY while the free drain retry can pick another
+            // endpoint; after that, reconnect as if steering were off.
+            let on_goaway = if drain_retried {
+                OnGoaway::Reconnect
+            } else {
+                OnGoaway::Fail
+            };
 
             let connected = match req.protocol {
                 OutboundProtocol::DOUBLEHBONE => {
                     // We box this since its not a common path and it would make the future really big.
-                    Box::pin(self.connect_hbone_double(source_addr, &req, connect_timeout)).await
+                    Box::pin(self.connect_hbone_double(
+                        source_addr,
+                        &req,
+                        on_goaway,
+                        connect_timeout,
+                    ))
+                    .await
                 }
                 OutboundProtocol::HBONE => self
-                    .connect_hbone(source_addr, &req, connect_timeout)
+                    .connect_hbone(source_addr, &req, on_goaway, connect_timeout)
                     .await
                     .map(|upstream| (upstream, None)),
                 OutboundProtocol::TCP => self
@@ -309,9 +356,14 @@ impl OutboundConnection {
                     ));
                 }
                 Err(e) => {
-                    let retry = retries < max_retries
-                        && Self::is_retriable_connection_error(&e)
-                        && backoff < deadline.saturating_duration_since(Instant::now());
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let drain_retry = (!drain_retried && !remaining.is_zero())
+                        .then(|| drain_retry_reason(self.pi.cfg.enable_hbone_goaway_steering, &e))
+                        .flatten();
+                    let retry = drain_retry.is_some()
+                        || (retries < max_retries
+                            && Self::is_retriable_connection_error(&e)
+                            && backoff < remaining);
                     if !retry {
                         connection_result_builder.build().record(Err(e));
                         return None;
@@ -321,8 +373,17 @@ impl OutboundConnection {
                     if let Some(wl) = &req.actual_destination_workload {
                         deprioritized.push(wl.uid.clone());
                     }
-                    retries += 1;
                     last_attempt = Some(connection_result_builder);
+                    if let Some(reason) = drain_retry {
+                        self.pi
+                            .metrics
+                            .drain_retries
+                            .get_or_create(&metrics::DrainRetryLabels { reason })
+                            .inc();
+                        drain_retried = true;
+                        continue;
+                    }
+                    retries += 1;
                     tokio::time::sleep(backoff).await;
                     backoff = backoff.saturating_mul(2).min(max_backoff);
                 }
@@ -370,6 +431,7 @@ impl OutboundConnection {
         &mut self,
         remote_addr: SocketAddr,
         req: &Request,
+        on_goaway: OnGoaway,
         connect_timeout: Option<Duration>,
     ) -> Result<(ConnectedUpstream, Option<DerivedWorkload>), Error> {
         let cert = self
@@ -379,7 +441,8 @@ impl OutboundConnection {
             .await?;
         let deadline = connect_timeout.map(|timeout| tokio::time::Instant::now() + timeout);
         // Both HBONE legs share the attempt deadline.
-        let (upgraded, _) = Box::pin(self.send_hbone_request(remote_addr, req, deadline)).await?;
+        let (upgraded, _) =
+            Box::pin(self.send_hbone_request(remote_addr, req, on_goaway, deadline)).await?;
         // The inner tunnel's streams also report the outer tunnel's teardown, which otherwise
         // only reaches them as an opaque error from the inner TLS stream.
         let teardown = TeardownCause::nested(upgraded.teardown_cause());
@@ -441,6 +504,8 @@ impl OutboundConnection {
                 wl_key,
                 revocation,
                 teardown,
+                // The remote gateway picks the workload, so there is none to mark.
+                None,
             ),
         )
         .await?;
@@ -476,10 +541,12 @@ impl OutboundConnection {
         &mut self,
         remote_addr: SocketAddr,
         req: &Request,
+        on_goaway: OnGoaway,
         connect_timeout: Option<Duration>,
     ) -> Result<ConnectedUpstream, Error> {
         let deadline = self.deadline_after_cert_fetch(connect_timeout).await?;
-        let (stream, _) = Box::pin(self.send_hbone_request(remote_addr, req, deadline)).await?;
+        let (stream, _) =
+            Box::pin(self.send_hbone_request(remote_addr, req, on_goaway, deadline)).await?;
         Ok(ConnectedUpstream::Hbone {
             stream,
             inner_drain: None,
@@ -572,6 +639,7 @@ impl OutboundConnection {
         &mut self,
         remote_addr: SocketAddr,
         req: &Request,
+        on_goaway: OnGoaway,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<(H2Stream, Option<Baggage>), Error> {
         // This is the single cluster/single-HBONE codepath (and also the outer tunnel
@@ -586,9 +654,13 @@ impl OutboundConnection {
             src: remote_addr.ip(),
             dst: req.actual_destination,
         });
-        Box::pin(self.pool.send_request_pooled(&pool_key, request, deadline))
-            .instrument(trace_span!("outbound connect"))
-            .await
+        let dst_uid = req.actual_destination_workload.as_ref().map(|wl| &wl.uid);
+        Box::pin(
+            self.pool
+                .send_request_pooled(&pool_key, dst_uid, on_goaway, request, deadline),
+        )
+        .instrument(trace_span!("outbound connect"))
+        .await
     }
 
     async fn connect_tcp(
@@ -2453,6 +2525,43 @@ mod tests {
         assert!(retriable(&Error::HttpStatus(
             http::StatusCode::GATEWAY_TIMEOUT
         )));
+        assert!(retriable(&Error::DrainingHttpStatus(
+            http::StatusCode::SERVICE_UNAVAILABLE
+        )));
+
+        assert!(
+            Error::DrainingHttpStatus(http::StatusCode::SERVICE_UNAVAILABLE).is_draining_refusal()
+        );
+        assert!(!Error::DrainingHttpStatus(http::StatusCode::UNAUTHORIZED).is_draining_refusal());
+        assert_eq!(
+            super::drain_retry_reason(
+                true,
+                &Error::DrainingHttpStatus(http::StatusCode::SERVICE_UNAVAILABLE)
+            ),
+            Some(metrics::DrainRetryReason::draining_response)
+        );
+        assert_eq!(
+            super::drain_retry_reason(
+                false,
+                &Error::DrainingHttpStatus(http::StatusCode::SERVICE_UNAVAILABLE)
+            ),
+            None
+        );
+        assert_eq!(
+            super::drain_retry_reason(
+                true,
+                &Error::DrainingHttpStatus(http::StatusCode::UNAUTHORIZED)
+            ),
+            None
+        );
+        assert_eq!(
+            super::drain_retry_reason(
+                true,
+                &Error::HttpStatus(http::StatusCode::SERVICE_UNAVAILABLE)
+            ),
+            None
+        );
+        assert!(!Error::HttpStatus(http::StatusCode::SERVICE_UNAVAILABLE).is_draining_refusal());
         assert!(!retriable(&Error::Teardown(
             crate::proxy::h2::Teardown::CertificateRevoked
         )));
@@ -2590,6 +2699,145 @@ mod tests {
         assert_eq!(total("istio_tcp_connections_closed_total"), 1);
         assert_eq!(total("istio_tcp_connections_failed_total"), 0);
         assert_eq!(total("istio_tcp_connection_retries_total"), 1);
+    }
+
+    /// An HBONE server that answers every CONNECT with 200 and sends each open connection a
+    /// graceful GOAWAY once `goaway` is set. Returns its accepted and closed connection counts.
+    fn spawn_goaway_hbone_server(
+        listener: tokio::net::TcpListener,
+        goaway: tokio::sync::watch::Receiver<bool>,
+    ) -> (
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use futures_util::StreamExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let id = Identity::Spiffe {
+            trust_domain: "cluster.local".into(),
+            namespace: "ns".into(),
+            service_account: "default".into(),
+        };
+        let certs = crate::tls::mock::generate_test_certs(
+            &id.into(),
+            Duration::ZERO,
+            Duration::from_secs(100),
+        );
+        let acceptor = crate::tls::mock::MockServerCertProvider::new(certs);
+        let mut tls_stream = crate::hyper_util::tls_server(acceptor, listener);
+        let (opened, closed) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (server_opened, server_closed) = (opened.clone(), closed.clone());
+        tokio::spawn(async move {
+            while let Some(stream) = tls_stream.next().await {
+                server_opened.fetch_add(1, Ordering::SeqCst);
+                let closed = server_closed.clone();
+                let mut goaway = goaway.clone();
+                tokio::spawn(async move {
+                    let conn = crate::hyper_util::http2_server().serve_connection(
+                        hyper_util::rt::TokioIo::new(stream),
+                        hyper::service::service_fn(
+                            |_req: hyper::Request<hyper::body::Incoming>| async {
+                                Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                                    http_body_util::Empty::<Bytes>::new(),
+                                ))
+                            },
+                        ),
+                    );
+                    tokio::pin!(conn);
+                    tokio::select! {
+                        _ = conn.as_mut() => {}
+                        _ = async { goaway.wait_for(|goaway| *goaway).await.is_ok() } => {
+                            conn.as_mut().graceful_shutdown();
+                            let _ = conn.await;
+                        }
+                    }
+                    closed.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+        });
+        (opened, closed)
+    }
+
+    // A peer ztunnel restart sends every pooled connection to it a GOAWAY. With two endpoints on
+    // that node and no configured retries, the drain retry fails over from the first to the
+    // second, whose pooled connection also has a GOAWAY; that checkout must reconnect rather than
+    // fail the connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn second_pooled_goaway_reconnects_after_the_drain_retry() {
+        use std::sync::atomic::Ordering;
+        initialize_telemetry();
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+        let port = listener_a.local_addr().unwrap().port();
+        let listener_b = tokio::net::TcpListener::bind(("127.0.0.4", port))
+            .await
+            .unwrap();
+        let (goaway_tx, goaway_rx) = tokio::sync::watch::channel(false);
+        let (opened_a, closed_a) = spawn_goaway_hbone_server(listener_a, goaway_rx.clone());
+        let (opened_b, closed_b) = spawn_goaway_hbone_server(listener_b, goaway_rx);
+
+        let backend = |last_octet, name| {
+            let mut wl = dest_workload(last_octet, name);
+            wl.tunnel_protocol = XdsProtocol::Hbone as i32;
+            wl.services = HashMap::from([(
+                "/example.com".to_string(),
+                PortList {
+                    ports: vec![Port {
+                        service_port: 80,
+                        target_port: 8080,
+                        app_protocol: 0,
+                    }],
+                },
+            )]);
+            wl
+        };
+        let metrics = test_proxy_metrics();
+        let mut oc = test_outbound_connection_with_metrics(
+            vec![backend(2, "backend-a"), backend(4, "backend-b")],
+            vec![example_service()],
+            metrics.clone(),
+        )
+        .await;
+        oc.hbone_port = port;
+        let src: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+
+        // Pool one connection to each endpoint.
+        for pod in ["127.0.0.2:8080", "127.0.0.4:8080"] {
+            let (connected, _, _builder, _guard) = oc
+                .connect_with_retries(src, pod.parse().unwrap(), 0, Instant::now())
+                .await
+                .expect("priming connect should succeed");
+            drop(connected);
+        }
+        let opened = || opened_a.load(Ordering::SeqCst) + opened_b.load(Ordering::SeqCst);
+        assert_eq!(opened(), 2);
+
+        goaway_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while closed_a.load(Ordering::SeqCst) + closed_b.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("both servers should close their connections after the GOAWAY");
+        // Give the client connection drivers time to read the GOAWAY before the EOF.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let result = oc
+            .connect_with_retries(src, "127.0.0.3:80".parse().unwrap(), 0, Instant::now())
+            .await;
+        assert!(
+            result.is_some(),
+            "a second pooled GOAWAY after the drain retry failed the connection"
+        );
+        assert_eq!(opened(), 3, "exactly one reconnect after the drain retry");
+        assert_eq!(
+            metrics
+                .drain_retries
+                .get_or_create(&metrics::DrainRetryLabels {
+                    reason: metrics::DrainRetryReason::goaway,
+                })
+                .get(),
+            1
+        );
     }
 
     #[tokio::test]

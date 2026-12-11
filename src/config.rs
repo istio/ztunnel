@@ -79,6 +79,8 @@ const OUTBOUND_CONNECT_MAX_RETRIES: &str = "OUTBOUND_CONNECT_MAX_RETRIES";
 const OUTBOUND_CONNECT_BASE_BACKOFF: &str = "OUTBOUND_CONNECT_BASE_BACKOFF";
 const OUTBOUND_CONNECT_MAX_BACKOFF: &str = "OUTBOUND_CONNECT_MAX_BACKOFF";
 const METRICS_EVICTION_TTL: &str = "METRICS_EVICTION_TTL";
+const DRAINING_ENDPOINT_TTL: &str = "DRAINING_ENDPOINT_TTL";
+const ENABLE_HBONE_GOAWAY_STEERING: &str = "ENABLE_HBONE_GOAWAY_STEERING";
 // CONNECTION_TERMINATION_DEADLINE configures an explicit deadline
 const CONNECTION_TERMINATION_DEADLINE: &str = "CONNECTION_TERMINATION_DEADLINE";
 // TERMINATION_GRACE_PERIOD_SECONDS configures the Kubernetes terminationGracePeriodSeconds configuration.
@@ -116,6 +118,7 @@ const DEFAULT_POOL_MAX_STREAMS_PER_CONNECTION: u16 = 100; //Go: 100, Hyper: 200,
 const DEFAULT_OUTBOUND_CONNECT_MAX_RETRIES: usize = 0;
 const DEFAULT_OUTBOUND_CONNECT_BASE_BACKOFF: Duration = Duration::from_millis(10);
 const DEFAULT_OUTBOUND_CONNECT_MAX_BACKOFF: Duration = Duration::from_millis(500);
+const DEFAULT_DRAINING_ENDPOINT_TTL: Duration = Duration::from_secs(10);
 
 const DEFAULT_INPOD_MARK: u32 = 1337;
 
@@ -243,6 +246,12 @@ pub struct Config {
     pub outbound_connect_base_backoff: Duration,
     /// Upper bound on the delay between outbound connect retries.
     pub outbound_connect_max_backoff: Duration,
+    /// How long a workload whose CONNECT response said it is draining is deprioritized.
+    pub draining_endpoint_ttl: Duration,
+    /// Steer new connections away from draining workloads: deprioritize those marked by a CONNECT
+    /// response or a pooled connection's GOAWAY, fail a checkout after a GOAWAY instead of
+    /// reconnecting, and retry a CONNECT a draining peer refused without counting it.
+    pub enable_hbone_goaway_steering: bool,
 
     /// How long a connection metric series may be idle (no open connections or activity) before it is evicted on scrape.
     /// Zero disables eviction; otherwise at least 1s.
@@ -843,6 +852,11 @@ pub fn construct_config(pc: ProxyConfig) -> Result<Config, Error> {
             OUTBOUND_CONNECT_MAX_BACKOFF,
             DEFAULT_OUTBOUND_CONNECT_MAX_BACKOFF,
         )?,
+        draining_endpoint_ttl: parse_duration_default(
+            DRAINING_ENDPOINT_TTL,
+            DEFAULT_DRAINING_ENDPOINT_TTL,
+        )?,
+        enable_hbone_goaway_steering: parse_default(ENABLE_HBONE_GOAWAY_STEERING, true)?,
 
         metrics_eviction_ttl: validate_metrics_eviction_ttl(parse_duration_default(
             METRICS_EVICTION_TTL,
