@@ -272,21 +272,11 @@ fn verify_spiffe_id(
     cert: &x509_parser::certificate::X509Certificate<'_>,
     prefix: &spiffe::SpiffeId,
 ) -> Result<(), rustls::Error> {
-    use x509_parser::prelude::*;
-    let got: Vec<String> = cert
-        .subject_alternative_name()
-        .map_err(|_e| {
-            rustls::Error::InvalidCertificate(
-                rustls::CertificateError::ApplicationVerificationFailure,
-            )
-        })?
-        .iter()
-        .flat_map(|san| san.value.general_names.iter())
-        .filter_map(|n| match n {
-            GeneralName::URI(uri) => Some(uri.to_string()),
-            _ => None,
-        })
-        .collect();
+    let uri = tls::certificate::uri_san(cert).map_err(|e| {
+        rustls::Error::InvalidCertificate(rustls::CertificateError::Other(rustls::OtherError(
+            Arc::new(DebugAsDisplay(e)),
+        )))
+    })?;
     let under_prefix = |id: spiffe::SpiffeId| {
         !prefix.path().is_empty()
             && id.trust_domain() == prefix.trust_domain()
@@ -295,11 +285,12 @@ fn verify_spiffe_id(
                 .strip_prefix(prefix.path())
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     };
-    // An X.509 SVID has exactly one URI SAN (X509-SVID, section 2), and it must be a valid
-    // SPIFFE ID. An invalid ID, such as `spiffe://td/a/../b`, must not match `spiffe://td/a`.
-    if got.len() == 1 && spiffe::SpiffeId::new(&got[0]).is_ok_and(under_prefix) {
+    // `uri_san` returns the one URI SAN of an X.509 SVID (X509-SVID, section 2). It must also be a
+    // valid SPIFFE ID. An invalid ID, such as `spiffe://td/a/../b`, must not match `spiffe://td/a`.
+    if uri.is_some_and(|uri| spiffe::SpiffeId::new(uri).is_ok_and(under_prefix)) {
         return Ok(());
     }
+    let got: Vec<String> = uri.into_iter().map(String::from).collect();
     let expected = format!("{prefix} or an ID under it");
     debug!("SPIFFE ID mismatch {got:?} != {expected}");
     Err(rustls::Error::InvalidCertificate(
