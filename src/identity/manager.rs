@@ -676,7 +676,7 @@ impl SecretManager {
             cfg.auth.clone(),
             cfg.proxy_mode == ProxyMode::Shared,
             cfg.secret_ttl.as_secs().try_into().unwrap_or(60 * 60 * 24),
-            cfg.ecc_curve,
+            cfg.workload_key_algorithm,
             cfg.ca_headers.vec.clone(),
         )
         .await?;

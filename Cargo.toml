@@ -84,7 +84,7 @@ prometheus-parse = "0.2"
 prost = { version = "0.14", default-features = false }
 prost-types = { version = "0.14", default-features = false }
 rand = { version = "0.9" , features = ["small_rng"]}
-rcgen = { version = "0.14", optional = true, features = ["pem"] }
+rcgen = { version = "0.14.12", optional = true, features = ["pem"] }
 rustls = { version = "0.23", features = ["tls12"], default-features = false }
 rustls-native-certs = "0.8"
 serde = { version = "1.0", features = ["derive", "rc"] }
@@ -161,8 +161,9 @@ local-ip-address = "0.6"
 matches = "0.1"
 test-case = "3.3"
 oid-registry = "0.8"
-rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
+rcgen = { version = "0.14.12", features = ["pem", "x509-parser"] }
 x509-parser = { version = "0.18", default-features = false, features = ["verify"] }
+aws-lc-rs = "1.18"
 time = "0.3"
 ctor = "1.0"
 tempfile = "3.27"
