@@ -301,8 +301,28 @@ impl<S> Server<S> {
             tokio::spawn(async move {
                 let stream = tokio_stream::wrappers::TcpListenerStream::new(bind);
                 let mut stream = stream.take_until(Box::pin(drain_stream.wait_for_drain()));
-                while let Some(Ok(socket)) = stream.next().await {
-                    socket.set_nodelay(true).unwrap();
+                let mut last_warn: Option<Instant> = None;
+                while let Some(res) = stream.next().await {
+                    let socket = match res {
+                        Ok(socket) => socket,
+                        Err(e) => {
+                            if proxy::util::is_runtime_shutdown(&e) {
+                                break;
+                            }
+                            // Per-connection errors don't need a pause; others (e.g. EMFILE) would spin.
+                            if !proxy::util::is_connection_error(&e) {
+                                if last_warn.is_none_or(|t| t.elapsed() >= ACCEPT_WARN_INTERVAL) {
+                                    warn!(component = name, "failed to accept connection: {e}");
+                                    last_warn = Some(Instant::now());
+                                }
+                                tokio::time::sleep(proxy::util::ACCEPT_ERROR_BACKOFF).await;
+                            }
+                            continue;
+                        }
+                    };
+                    if let Err(e) = socket.set_nodelay(true) {
+                        debug!(component = name, "failed to set TCP_NODELAY: {e}");
+                    }
                     let drain = drain_connections.clone();
                     let state = state.clone();
                     let service = make_service(state);
@@ -336,3 +356,5 @@ impl<S> Server<S> {
         }
     }
 }
+
+const ACCEPT_WARN_INTERVAL: Duration = Duration::from_secs(5);
