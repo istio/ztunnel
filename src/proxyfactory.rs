@@ -59,30 +59,33 @@ impl ProxyFactory {
 
         // Initialize CRL manager if crl_path is set
         let crl_manager = if let Some(crl_path) = &config.crl_path {
-            match tls::crl::CrlManager::new(crl_path.clone(), proxy_metrics.clone()) {
-                Ok(manager) => {
-                    let manager_arc = Arc::new(manager);
-
-                    if let Err(e) = manager_arc.start_file_watcher() {
-                        tracing::warn!(
-                            "crl file watcher could not be started: {}. \
-                            crl validation will continue with current file, but \
-                            crl updates will require restarting ztunnel.",
-                            e
-                        );
-                    }
-
-                    Some(manager_arc)
-                }
+            // CrlManager::new only reports an error when the file is there but unusable; a path
+            // that is not mounted yet is loaded on first validation instead. Dropping the manager
+            // here would leave every proxy this factory builds with no CRL to check against, so
+            // an unusable CRL fails startup rather than disabling revocation checking.
+            let loaded = tls::crl::CrlManager::new(crl_path.clone(), proxy_metrics.clone());
+            let manager = match loaded {
+                Ok(manager) => Arc::new(manager),
                 Err(e) => {
-                    tracing::warn!(
+                    error!(
                         path = ?crl_path,
                         error = %e,
                         "failed to initialize crl manager"
                     );
-                    None
+                    return Err(std::io::Error::other(e));
                 }
+            };
+
+            if let Err(e) = manager.start_file_watcher() {
+                tracing::warn!(
+                    "crl file watcher could not be started: {}. \
+                    crl validation will continue with current file, but \
+                    crl updates will require restarting ztunnel.",
+                    e
+                );
             }
+
+            Some(manager)
         } else {
             None
         };
@@ -227,4 +230,60 @@ pub struct ProxyResult {
     pub proxy: Option<Proxy>,
     pub dns_proxy: Option<dns::Server>,
     pub connection_manager: Option<ConnectionManager>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_helpers;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use tempfile::NamedTempFile;
+
+    fn new_factory(crl_path: Option<PathBuf>) -> std::io::Result<ProxyFactory> {
+        let cfg = config::Config {
+            crl_path,
+            dns_proxy: false,
+            ..test_helpers::test_config()
+        };
+        let (_drain_tx, drain_rx) = crate::drain::new();
+        ProxyFactory::new(
+            Arc::new(cfg),
+            test_helpers::new_proxy_state(&[], &[], &[]),
+            crate::identity::mock::new_secret_manager(std::time::Duration::from_secs(10)),
+            test_helpers::helpers::test_proxy_metrics(),
+            None,
+            drain_rx,
+        )
+    }
+
+    #[test]
+    fn test_unusable_crl_file_fails_startup() {
+        let mut file = NamedTempFile::new().expect("failed to create temporary test file");
+        file.write_all(b"not a valid CRL")
+            .expect("failed to write test data to temporary file");
+        file.flush().expect("failed to flush temporary test file");
+
+        let result = new_factory(Some(file.path().to_path_buf()));
+        assert!(
+            result.is_err(),
+            "a configured CRL that cannot be parsed must not leave revocation checking off"
+        );
+    }
+
+    #[test]
+    fn test_missing_crl_file_keeps_crl_manager() {
+        let factory = new_factory(Some(PathBuf::from("/nonexistent/path/crl.pem")))
+            .expect("a CRL file that is not mounted yet is retried on first validation");
+        assert!(
+            factory.crl_manager.is_some(),
+            "revocation checking should stay enabled"
+        );
+    }
+
+    #[test]
+    fn test_no_crl_path_leaves_crl_manager_unset() {
+        let factory = new_factory(None).expect("no crl path is configured");
+        assert!(factory.crl_manager.is_none());
+    }
 }
