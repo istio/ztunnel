@@ -359,6 +359,7 @@ impl Inbound {
                 if let Some(TunnelRequest {
                     protocol: Protocol::PROXY,
                     tunnel_target,
+                    ..
                 }) = ri.tunnel_request
                 {
                     let Connection {
@@ -423,11 +424,14 @@ impl Inbound {
         .map_err(InboundError::build(StatusCode::SERVICE_UNAVAILABLE))?;
 
         let original_dst = conn.dst;
-        // Connection has 15008, swap with the real port
-        let conn = Connection {
-            dst: upstream_addr,
-            ..conn
+        // Connection has 15008, swap with the real port. An application tunnel moves the
+        // connection to its own port, which is not the port the client asked for, so keep the
+        // requested one here: this is what authorization and service attribution run against.
+        let dst = match &tunnel_request {
+            Some(t) => SocketAddr::new(upstream_addr.ip(), t.requested_port),
+            None => upstream_addr,
         };
+        let conn = Connection { dst, ..conn };
 
         let rbac_ctx = ProxyRbacContext {
             conn,
@@ -714,6 +718,7 @@ impl Inbound {
                     Some(TunnelRequest {
                         tunnel_target,
                         protocol,
+                        requested_port: dest.port(),
                     }),
                 )
             }
@@ -727,6 +732,8 @@ impl Inbound {
 pub(super) struct TunnelRequest {
     tunnel_target: SocketAddr,
     protocol: Protocol,
+    /// The port the client asked for, before the tunnel's port override.
+    requested_port: u16,
 }
 
 #[derive(Debug)]
@@ -1012,6 +1019,13 @@ mod tests {
             Some((ip, port, protocol_addr)) => {
                 let ir = inbound_request.unwrap();
                 assert_eq!(ir.upstream_addr, SocketAddr::new(ip.parse().unwrap(), port));
+                // Authorization and service attribution run against the destination the client
+                // asked for, so an application tunnel moving the connection to its own port must
+                // not change it.
+                assert_eq!(
+                    ir.rbac_ctx.conn.dst,
+                    SocketAddr::new(ip.parse().unwrap(), TARGET_PORT)
+                );
                 match ir.tunnel_request {
                     Some(addr) => assert_eq!(
                         addr.tunnel_target,
