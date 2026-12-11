@@ -93,9 +93,7 @@ impl Authorization {
         let ns = conn
             .src_identity
             .as_ref()
-            .map(|i| match i {
-                Identity::Spiffe { namespace, .. } => namespace.to_owned(), // may be more clear if we use to_owned() to denote change from borrowed to owned
-            })
+            .map(|i| i.namespace().clone())
             .unwrap_or_default();
         if self.rules.is_empty() {
             trace!(matches = false, "empty rules");
@@ -293,11 +291,9 @@ pub struct ServiceAccountMatch {
 impl ServiceAccountMatch {
     pub fn matches(&self, check: &Option<&Identity>) -> bool {
         match check {
-            Some(Identity::Spiffe {
-                trust_domain: _,
-                namespace,
-                service_account,
-            }) => namespace == &self.namespace && service_account == &self.service_account,
+            Some(id) => {
+                id.namespace() == &self.namespace && id.service_account() == &self.service_account
+            }
             // No identity at all, this does not match
             None => false,
         }
@@ -524,6 +520,14 @@ mod tests {
         }
     }
 
+    /// `tls_conn` with an extended ID.
+    fn tls_conn_extended() -> Connection {
+        Connection {
+            src_identity: Some("spiffe://td/t/1/ns/namespace/sa/account".parse().unwrap()),
+            ..tls_conn()
+        }
+    }
+
     #[test]
     fn rbac_empty_policy() {
         assert!(
@@ -669,29 +673,42 @@ mod tests {
     rbac_test!(namespaces, vec![StringMatch::Exact("namespace".into())],
         &plaintext_conn() => false,
         &tls_conn() => true,
-        &tls_conn_alt() => false);
+        &tls_conn_alt() => false,
+        &tls_conn_extended() => true);
     rbac_test!(not_namespaces, vec![StringMatch::Exact("namespace".into())],
         &plaintext_conn() => true,
         &tls_conn() => false,
-        &tls_conn_alt() => true);
+        &tls_conn_alt() => true,
+        &tls_conn_extended() => false);
 
     rbac_test!(service_accounts, vec![ServiceAccountMatch {namespace: "namespace".into(), service_account: "account".into() }],
         &plaintext_conn() => false,
         &tls_conn() => true,
-        &tls_conn_alt() => false);
+        &tls_conn_alt() => false,
+        &tls_conn_extended() => true);
     rbac_test!(not_service_accounts, vec![ServiceAccountMatch {namespace: "namespace".into(), service_account: "account".into() }],
         &plaintext_conn() => true,
         &tls_conn() => false,
-        &tls_conn_alt() => true);
+        &tls_conn_alt() => true,
+        &tls_conn_extended() => false);
 
+    // `principals` match the full ID.
     rbac_test!(principals, vec![StringMatch::Exact("td/ns/namespace/sa/account".into())],
         &plaintext_conn() => false,
         &tls_conn() => true,
-        &tls_conn_alt() => false);
+        &tls_conn_alt() => false,
+        &tls_conn_extended() => false);
     rbac_test!(not_principals, vec![StringMatch::Exact("td/ns/namespace/sa/account".into())],
         &plaintext_conn() => true,
         &tls_conn() => false,
-        &tls_conn_alt() => true);
+        &tls_conn_alt() => true,
+        &tls_conn_extended() => true);
+    rbac_test!(principals_extended, principals, vec![StringMatch::Exact("td/t/1/ns/namespace/sa/account".into())],
+        &tls_conn() => false,
+        &tls_conn_extended() => true);
+    rbac_test!(not_principals_extended, not_principals, vec![StringMatch::Exact("td/t/1/ns/namespace/sa/account".into())],
+        &tls_conn() => true,
+        &tls_conn_extended() => false);
 
     rbac_test!(source_ips, vec![IpNet::new("127.0.0.1".parse().unwrap(), 32).unwrap()],
         &plaintext_conn() => true,
