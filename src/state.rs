@@ -106,10 +106,13 @@ type DrainingSnapshot = Arc<HashMap<Strng, std::time::Instant>>;
 /// Workloads that recently said they are draining, shared node-wide. Keyed by UID so IP reuse is unaffected.
 ///
 /// Read on every outbound connection but written only when a workload is marked, so writers replace the
-/// whole map and readers just clone the `Arc`.
+/// whole map and readers just clone the `Arc`. All publishers hold `updates` and build replacements
+/// outside the snapshot lock.
 #[derive(Debug, Default)]
 pub struct DrainingEndpoints {
     snapshot: std::sync::RwLock<DrainingSnapshot>,
+    // Marks wait for publication. Readers skip publishing a prune if a writer is busy.
+    updates: std::sync::Mutex<()>,
     marks: Family<DrainMarkLabels, Counter>,
 }
 
@@ -117,6 +120,7 @@ impl DrainingEndpoints {
     pub fn new(marks: Family<DrainMarkLabels, Counter>) -> Self {
         Self {
             snapshot: Default::default(),
+            updates: Default::default(),
             marks,
         }
     }
@@ -130,58 +134,83 @@ impl DrainingEndpoints {
 
     pub fn mark(&self, uid: Strng, signal: DrainSignal, ttl: std::time::Duration) {
         let now = std::time::Instant::now();
-        // Every CONNECT to a draining workload reports it. Only the first rebuilds
-        // the map; later ones refresh the TTL once half of it has passed.
-        let fresh = |snap: &DrainingSnapshot| {
-            snap.get(&uid)
+        if self
+            .snapshot
+            .read()
+            .expect("mutex")
+            .get(&uid)
+            .is_some_and(|expires| *expires > now + ttl / 2)
+        {
+            return;
+        }
+        let updating = self.updates.lock().expect("mutex");
+        let now = std::time::Instant::now();
+        let current = {
+            let current = self.snapshot.read().expect("mutex");
+            // Every CONNECT to a draining workload reports it. Only the first rebuilds
+            // the map; later ones refresh the TTL once half of it has passed.
+            if current
+                .get(&uid)
                 .is_some_and(|expires| *expires > now + ttl / 2)
+            {
+                return;
+            }
+            current.clone()
         };
-        if fresh(&self.snapshot.read().expect("mutex")) {
-            return;
-        }
-        let mut current = self.snapshot.write().expect("mutex");
-        if fresh(&current) {
-            return;
-        }
         let mut next = Self::live(&current, now);
         let result = if next.insert(uid.clone(), now + ttl).is_none() {
-            info!(workload = %uid, reason = signal.describe(), "upstream is draining, deprioritizing endpoint");
             DrainMarkResult::added
         } else {
             DrainMarkResult::extended
         };
+        let next = Arc::new(next);
+        *self.snapshot.write().expect("mutex") = next;
+        drop(updating);
+        if result == DrainMarkResult::added {
+            info!(workload = %uid, reason = signal.describe(), "upstream is draining, deprioritizing endpoint");
+        }
         self.marks
             .get_or_create(&DrainMarkLabels { signal, result })
             .inc();
-        *current = Arc::new(next);
     }
 
     /// The current set, pruned of expired entries so an idle set is empty again and readers can
     /// take the fast path.
     fn snapshot(&self) -> DrainingSnapshot {
+        let current = self.snapshot.read().expect("mutex").clone();
         let now = std::time::Instant::now();
-        let all_live = |snap: &DrainingSnapshot| snap.values().all(|expires| *expires > now);
-        {
-            let current = self.snapshot.read().expect("mutex");
-            if all_live(&current) {
-                return current.clone();
-            }
+        if current.values().all(|expires| *expires > now) {
+            return current;
         }
+        // The filtered view is valid for this connection even if another writer wins.
+        let next = Arc::new(Self::live(&current, now));
+        self.try_publish_prune(&current, next.clone());
+        next
+    }
+
+    fn try_publish_prune(&self, previous: &DrainingSnapshot, next: DrainingSnapshot) -> bool {
+        let Ok(_updating) = self.updates.try_lock() else {
+            return false;
+        };
+        // A mark may have been published while we filtered the map.
         let mut current = self.snapshot.write().expect("mutex");
-        if !all_live(&current) {
-            *current = Arc::new(Self::live(&current, now));
+        if !Arc::ptr_eq(&current, previous) {
+            return false;
         }
-        current.clone()
+        *current = next;
+        true
     }
 
     fn live(
         snap: &DrainingSnapshot,
         now: std::time::Instant,
     ) -> HashMap<Strng, std::time::Instant> {
-        snap.iter()
-            .filter(|(_, expires)| **expires > now)
-            .map(|(uid, expires)| (uid.clone(), *expires))
-            .collect()
+        // Clone the table rather than reinserting and rehashing every live UID.
+        let mut next = (**snap).clone();
+        next.retain(|_, expires| *expires > now);
+        // Release peak-rollout capacity once most entries have expired.
+        next.shrink_to(next.len().saturating_mul(2));
+        next
     }
 }
 
@@ -2475,6 +2504,121 @@ mod tests {
         let full = expires(&draining);
         draining.mark(a.clone(), DrainSignal::response_header, short);
         assert_eq!(expires(&draining), full);
+    }
+
+    #[test]
+    fn draining_stale_prune_preserves_a_concurrent_mark() {
+        let draining = DrainingEndpoints::default();
+        draining.mark(strng::new("expired"), DrainSignal::goaway, Duration::ZERO);
+        // Capture a reader's snapshot before another thread publishes a mark.
+        let previous = draining.snapshot.read().unwrap().clone();
+        let pruned = Arc::new(DrainingEndpoints::live(
+            &previous,
+            std::time::Instant::now(),
+        ));
+        assert!(pruned.is_empty());
+
+        draining.mark(
+            strng::new("new"),
+            DrainSignal::goaway,
+            Duration::from_secs(10),
+        );
+        assert!(!draining.try_publish_prune(&previous, pruned));
+        let current = draining.snapshot();
+        assert_eq!(current.len(), 1);
+        assert!(current.contains_key(&strng::new("new")));
+        // Publishing and pruning must not mutate snapshots already held by connections.
+        assert!(previous.contains_key(&strng::new("expired")));
+        assert!(!previous.contains_key(&strng::new("new")));
+    }
+
+    #[test]
+    fn draining_concurrent_marks_are_not_lost_or_double_counted() {
+        let draining = DrainingEndpoints::default();
+        let uids: Vec<_> = (0..256).map(|i| strng::format!("workload-{i}")).collect();
+        let start = std::sync::Barrier::new(5);
+        std::thread::scope(|scope| {
+            for writer in 0..4 {
+                let draining = &draining;
+                let uids = &uids;
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    // Each writer starts on a different UID, then overlaps the others.
+                    for index in 0..uids.len() {
+                        let uid = &uids[(index + writer * 64) % uids.len()];
+                        draining.mark(
+                            uid.clone(),
+                            DrainSignal::response_header,
+                            Duration::from_secs(60),
+                        );
+                        assert!(draining.snapshot().contains_key(uid));
+                    }
+                });
+            }
+            start.wait();
+            for _ in 0..256 {
+                let _ = draining.snapshot();
+            }
+        });
+        let current = draining.snapshot();
+        assert_eq!(current.len(), uids.len());
+        assert!(uids.iter().all(|uid| current.contains_key(uid)));
+        assert_eq!(
+            draining.mark_count(DrainSignal::response_header, DrainMarkResult::added),
+            256
+        );
+        assert_eq!(
+            draining.mark_count(DrainSignal::response_header, DrainMarkResult::extended),
+            0
+        );
+    }
+
+    #[test]
+    fn draining_refresh_preserves_existing_snapshot() {
+        let draining = DrainingEndpoints::default();
+        let uid = strng::new("workload");
+        draining.mark(uid.clone(), DrainSignal::goaway, Duration::from_secs(2));
+        let before = draining.snapshot();
+        let expiry = before[&uid];
+        draining.mark(
+            uid.clone(),
+            DrainSignal::response_header,
+            Duration::from_secs(10),
+        );
+        assert_eq!(before[&uid], expiry);
+        assert!(draining.snapshot()[&uid] > expiry + Duration::from_secs(5));
+    }
+
+    #[test]
+    fn draining_readers_and_fresh_marks_do_not_wait_for_rebuilds() {
+        let draining = DrainingEndpoints::default();
+        let uid = strng::new("workload");
+        let ttl = Duration::from_secs(60);
+        draining.mark(uid.clone(), DrainSignal::response_header, ttl);
+        draining.mark(strng::new("expired"), DrainSignal::goaway, Duration::ZERO);
+        std::thread::scope(|scope| {
+            // Pause a writer in the rebuild phase, when it holds only the updates mutex.
+            let updating = draining.updates.lock().unwrap();
+            let (sent, received) = std::sync::mpsc::channel();
+            let draining = &draining;
+            let uid = &uid;
+            scope.spawn(move || {
+                let view = draining.snapshot();
+                assert!(view.contains_key(uid));
+                assert_eq!(view.len(), 1);
+                assert_eq!(draining.snapshot.read().unwrap().len(), 2);
+                draining.mark(uid.clone(), DrainSignal::response_header, ttl);
+                sent.send(()).unwrap();
+            });
+            let completed = received.recv_timeout(Duration::from_secs(5));
+            // Release before asserting so even a failing test can join the worker.
+            drop(updating);
+            assert!(
+                completed.is_ok(),
+                "snapshot reads and fresh marks must not wait for a rebuild"
+            );
+        });
     }
 
     #[tokio::test]
