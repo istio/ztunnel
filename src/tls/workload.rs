@@ -408,3 +408,167 @@ impl ServerCertVerifier for IdentityVerifier {
             .supported_schemes()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_helpers::helpers;
+    use crate::tls::WorkloadCertificate;
+    use crate::tls::mock::{TEST_ROOT, TEST_ROOT_KEY, TestIdentity, generate_test_certs_with_root};
+    use std::str::FromStr;
+    use std::time::{Duration, SystemTime};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    fn verifier(trust_domain: Option<&str>) -> TrustDomainVerifier {
+        TrustDomainVerifier {
+            base: rustls::server::WebPkiClientVerifier::no_client_auth(),
+            trust_domain: trust_domain.map(Into::into),
+        }
+    }
+
+    fn cert_with_sans(sans: &[&str]) -> CertificateDer<'static> {
+        use rcgen::{CertificateParams, KeyPair, SanType, string::Ia5String};
+        let mut p = CertificateParams::default();
+        // A "dns:" prefix makes a DNS SAN; bare values are URI SANs.
+        p.subject_alt_names = sans
+            .iter()
+            .map(|s| match s.strip_prefix("dns:") {
+                Some(d) => SanType::DnsName(Ia5String::try_from(d.to_string()).unwrap()),
+                None => SanType::URI(Ia5String::try_from(s.to_string()).unwrap()),
+            })
+            .collect();
+        let kp = KeyPair::generate().unwrap();
+        p.self_signed(&kp).unwrap().der().clone()
+    }
+
+    /// An X509-SVID carries exactly one URI SAN, and the one the verifier checks has to be the
+    /// one `tls::identity` later hands to authorization. Anything else and the trust domain gate
+    /// could pass on one SAN while the connection is authorized as another.
+    #[test]
+    fn trust_domain_requires_exactly_one_uri_san() {
+        let v = verifier(Some("cluster.local"));
+
+        let ok = cert_with_sans(&["spiffe://cluster.local/ns/a/sa/b"]);
+        assert!(v.verify_trust_domain(&ok).is_ok());
+
+        // Other SAN types are permitted alongside the single URI SAN.
+        let with_dns = cert_with_sans(&["spiffe://cluster.local/ns/a/sa/b", "dns:a.example.com"]);
+        assert!(v.verify_trust_domain(&with_dns).is_ok());
+
+        // No URI SAN at all leaves no identity for authorization to match on.
+        assert!(v.verify_trust_domain(&cert_with_sans(&[])).is_err());
+        assert!(
+            v.verify_trust_domain(&cert_with_sans(&["dns:a.example.com"]))
+                .is_err()
+        );
+
+        // A single identity from another trust domain is rejected, as before.
+        let foreign = cert_with_sans(&["spiffe://other.local/ns/a/sa/b"]);
+        assert!(v.verify_trust_domain(&foreign).is_err());
+
+        // A second URI SAN is rejected even when it is not a SPIFFE ID, and two SPIFFE IDs are
+        // rejected in either order and when both are local.
+        for sans in [
+            ["spiffe://cluster.local/ns/a/sa/b", "https://a.example.com"],
+            [
+                "spiffe://other.local/ns/prod/sa/admin",
+                "spiffe://cluster.local/ns/a/sa/b",
+            ],
+            [
+                "spiffe://cluster.local/ns/a/sa/b",
+                "spiffe://other.local/ns/prod/sa/admin",
+            ],
+            [
+                "spiffe://cluster.local/ns/a/sa/b",
+                "spiffe://cluster.local/ns/c/sa/d",
+            ],
+        ] {
+            assert!(
+                v.verify_trust_domain(&cert_with_sans(&sans)).is_err(),
+                "{sans:?} was accepted"
+            );
+        }
+    }
+
+    fn workload_cert(id: &TestIdentity) -> WorkloadCertificate {
+        let (key, cert) = generate_test_certs_with_root(
+            id,
+            SystemTime::now(),
+            SystemTime::now() + Duration::from_secs(3600),
+            None,
+            TEST_ROOT_KEY,
+        );
+        WorkloadCertificate::new(key.as_bytes(), cert.as_bytes(), vec![TEST_ROOT]).unwrap()
+    }
+
+    /// Runs a real handshake against `server_config` and returns the identity the server would
+    /// authorize the connection as, or the error that stopped the handshake.
+    async fn handshake_identity(
+        server: &WorkloadCertificate,
+        client: &WorkloadCertificate,
+        server_id: Identity,
+    ) -> Result<Option<Identity>, io::Error> {
+        let acceptor = TlsAcceptor::from(Arc::new(server.server_config(None).unwrap()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = tokio::task::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            let mut tls = acceptor.accept(stream).await?;
+            let id = {
+                let (_, ssl) = tls.get_ref();
+                tls::identity(&tls::certificate_from_connection(ssl))
+            };
+            // Write once so the test only reports success for a handshake that really completed.
+            tls.write_all(b"serv").await?;
+            Ok::<_, io::Error>(id)
+        });
+
+        let connector = client.outbound_connector(vec![server_id], None).unwrap();
+        let stream = TcpStream::connect(addr).await.unwrap();
+        if let Ok(mut tls) = connector.connect(stream).await {
+            let mut buf = [0u8; 4];
+            let _ = tls.read_exact(&mut buf).await;
+        }
+        accepted.await.unwrap()
+    }
+
+    /// The identity the server authorizes an inbound connection as is the one the client cert
+    /// verifier checked the trust domain of.
+    #[tokio::test]
+    async fn inbound_authorizes_the_verified_identity() {
+        helpers::initialize_telemetry();
+        let server_id = Identity::from_str("spiffe://cluster.local/ns/srv/sa/srv").unwrap();
+        let server = workload_cert(&TestIdentity::Identity(server_id.clone()));
+
+        let client = workload_cert(&TestIdentity::Identity(
+            Identity::from_str("spiffe://cluster.local/ns/a/sa/b").unwrap(),
+        ));
+        let id = handshake_identity(&server, &client, server_id.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            id.map(|i| i.to_string()).as_deref(),
+            Some("spiffe://cluster.local/ns/a/sa/b")
+        );
+
+        // Same root, a foreign identity first and a local one second. The handshake used to
+        // succeed on the local SAN and the connection was then authorized as
+        // other.local/ns/prod/sa/admin, which namespace and serviceAccount rules match on.
+        let two_ids = workload_cert(&TestIdentity::Uris(vec![
+            "spiffe://other.local/ns/prod/sa/admin".to_string(),
+            "spiffe://cluster.local/ns/a/sa/b".to_string(),
+        ]));
+        handshake_identity(&server, &two_ids, server_id.clone())
+            .await
+            .unwrap_err();
+
+        // A cert with no URI SAN does not get a connection either; there would be no identity
+        // to authorize it as.
+        let no_uri = workload_cert(&TestIdentity::Ip("10.0.0.1".parse().unwrap()));
+        handshake_identity(&server, &no_uri, server_id)
+            .await
+            .unwrap_err();
+    }
+}
