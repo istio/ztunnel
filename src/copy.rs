@@ -204,10 +204,12 @@ pub trait ResizeBufRead {
     fn resize(self: Pin<&mut Self>, new_size: usize);
 }
 
-// Initially we create a 1k buffer for each connection. Note currently there are 3 buffers per connection.
+// Initially we create a 3 KiB buffer for each connection so larger first writes, such as
+// post-quantum TLS ClientHellos (~1.5-2 KiB with X25519MLKEM768), are forwarded without splitting.
+// Note currently there are 3 buffers per connection.
 // Outbound: downstream to app. Upstream HBONE is optimized to avoid.
 // Inbound: downstream HBONE, upstream to app. Downstream HBONE can be optimized, but is not yet.
-const INITIAL_BUFFER_SIZE: usize = 1024;
+const INITIAL_BUFFER_SIZE: usize = 3 * 1024;
 // We increase up to 16k for high traffic connections.
 // TLS record size max is 16k. But we also have an H2 frame header, so leave a bit of room for that.
 const LARGE_BUFFER_SIZE: usize = 16_384 - 64;
@@ -951,5 +953,29 @@ pub(crate) mod tests {
         copy_bidirectional(side(true), side(false), &connection_result())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn initial_write_forwards_pqc_client_hello_without_splitting() {
+        initialize_telemetry();
+        let (mut client, downstream) = tokio::io::duplex(8192);
+        let (mut server, upstream) = tokio::io::duplex(8192);
+
+        let copy = tokio::spawn(async move {
+            let cr = connection_result();
+            copy_bidirectional(downstream, upstream, &cr).await
+        });
+
+        let payload = vec![0x16u8; 2048];
+        client.write_all(&payload).await.unwrap();
+
+        let mut first_chunk = vec![0u8; 4096];
+        let n = server.read(&mut first_chunk).await.unwrap();
+        assert_eq!(n, payload.len());
+        assert_eq!(&first_chunk[..n], payload.as_slice());
+
+        drop(client);
+        drop(server);
+        copy.await.unwrap().unwrap();
     }
 }
