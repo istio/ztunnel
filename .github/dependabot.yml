@@ -5,10 +5,6 @@ updates:
     schedule:
       interval: "weekly"
     rebase-strategy: "disabled"
-    ignore:
-      # Remove once https://github.com/istio/ztunnel/issues/2100 is fixed.
-      - dependency-name: "h2"
-        versions: [">= 0.4.16"]
     target-branch: "master"
     groups:
       all-dependencies:
@@ -23,9 +19,6 @@ updates:
     ignore:
       - dependency-name: "criterion"
         versions: [">= 0.6"]
-      # Remove once https://github.com/istio/ztunnel/issues/2100 is fixed.
-      - dependency-name: "h2"
-        versions: [">= 0.4.16"]
     target-branch: "release-1.32"
     commit-message:
       # Trailing space prevents Dependabot from appending a colon after the bracket.
@@ -43,9 +36,6 @@ updates:
     ignore:
       - dependency-name: "criterion"
         versions: [">= 0.6"]
-      # Remove once https://github.com/istio/ztunnel/issues/2100 is fixed.
-      - dependency-name: "h2"
-        versions: [">= 0.4.16"]
     target-branch: "release-1.31"
     commit-message:
       # Trailing space prevents Dependabot from appending a colon after the bracket.
@@ -63,9 +53,6 @@ updates:
     ignore:
       - dependency-name: "criterion"
         versions: [">= 0.6"]
-      # Remove once https://github.com/istio/ztunnel/issues/2100 is fixed.
-      - dependency-name: "h2"
-        versions: [">= 0.4.16"]
     target-branch: "release-1.30"
     commit-message:
       # Trailing space prevents Dependabot from appending a colon after the bracket.
