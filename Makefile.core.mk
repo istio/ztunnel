@@ -38,7 +38,7 @@ check-features:
 	cargo check --no-default-features -F tls-aws-lc -F jemalloc
 	cargo check --no-default-features -F tls-openssl -F jemalloc
 	cargo check --no-default-features -F tls-aws-lc
-	(cd fuzz; RUSTFLAGS="--cfg fuzzing" cargo check)
+	RUSTFLAGS="--cfg fuzzing" cargo check -p ztunnel-fuzz
 
 # target in common/Makefile.common.mk doesn't handle our third party vendored files; only check golang and rust codes
 lint-copyright:
@@ -68,7 +68,6 @@ release:
 	./scripts/release.sh
 
 gen: format
-	(cd fuzz; cargo update ztunnel 2>/dev/null || true)
 
 gen-check: gen check-clean-repo
 

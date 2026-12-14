@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "fuzz"]
+default-members = ["."]
+
 [package]
 name = "ztunnel"
 version = "0.0.0"
