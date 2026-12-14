@@ -112,7 +112,7 @@ impl Authorization {
                 // So we need ANY mg to match...
                 let mut clause_match = false;
                 for mg in clause.iter() {
-                    // Empty matches come from HTTP attributes istiod stripped. 
+                    // Empty matches come from HTTP attributes istiod stripped.
                     // ALLOW skips them, so they can't widen access.
                     // DENY only requires L4 attributes to match:
                     //   from: ns=pci, when: header x=y  =>  deny from ns=pci
