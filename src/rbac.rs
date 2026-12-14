@@ -112,9 +112,11 @@ impl Authorization {
                 // So we need ANY mg to match...
                 let mut clause_match = false;
                 for mg in clause.iter() {
-                    // Istiod can leave an empty match after stripping HTTP attributes.
-                    // For DENY, it must match to fail closed while the remaining L4
-                    // clauses still apply. Keep empty matches from broadening ALLOW.
+                    // Empty matches come from HTTP attributes istiod stripped. 
+                    // ALLOW skips them, so they can't widen access.
+                    // DENY only requires L4 attributes to match:
+                    //   from: ns=pci, when: header x=y  =>  deny from ns=pci
+                    //   when: header x=y                =>  deny everything (fail closed)
                     if self.action == RbacAction::Allow && mg.is_empty() {
                         trace!(matches = false, "empty match");
                         continue;
