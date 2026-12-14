@@ -624,15 +624,32 @@ impl ServiceStore {
         }
     }
 
+    /// Returns the namespaced hostnames of the Kubernetes headless [Service]s matching the
+    /// given hostname. If a namespace is provided, filter for visibility, as
+    /// [Self::get_best_by_host] does: a NAMESPACE-scoped service must not be reachable from
+    /// another namespace through the pod FQDN of one of its endpoints either.
     pub fn get_headless_by_host(
         &self,
         host: &Strng,
         cluster_local_domain: &str,
+        ns: Option<&Strng>,
     ) -> Vec<NamespacedHostname> {
         self.get_by_host(&strng::new(host))
             .into_iter()
             .flat_map(|svcs| svcs.into_iter())
             .filter(|svc| svc.is_kubernetes_headless(cluster_local_domain))
+            .filter(|svc| {
+                let visible = ns.is_none_or(|n| svc.visible_to(n));
+                if !visible {
+                    debug!(
+                        hostname = %svc.hostname,
+                        service_namespace = %svc.namespace,
+                        client_namespace = ns.map(Strng::as_str).unwrap_or(""),
+                        "visibility filtering: service not visible to client namespace"
+                    );
+                }
+                visible
+            })
             .map(|svc| svc.namespaced_hostname())
             .collect_vec()
     }
@@ -1218,6 +1235,40 @@ mod tests {
                 .namespace,
             ns_a,
         );
+    }
+
+    #[test]
+    fn namespace_visibility_headless_host() {
+        const DOMAIN: &str = ".svc.cluster.local";
+        let mut store = ServiceStore::default();
+        let ns_a: Strng = "ns-a".into();
+        let ns_b: Strng = "ns-b".into();
+
+        // NAMESPACE-scoped headless service (no VIP). The DNS server resolves a pod FQDN
+        // (`pod-0.<svc>.<ns>.svc.cluster.local`) against this.
+        let mut nslocal = make_service("headlesslocal", "ns-a", vec![], vec![]);
+        nslocal.visibility = Visibility::Namespace;
+        let ns_host = nslocal.hostname.clone();
+        store.insert(nslocal);
+
+        // Same-namespace client resolves it.
+        let same_ns = store.get_headless_by_host(&ns_host, DOMAIN, Some(&ns_a));
+        assert_eq!(same_ns, vec![nshost("headlesslocal", "ns-a")]);
+
+        // Out-of-namespace client: the service is not visible, so its pods are not served either.
+        let other_ns = store.get_headless_by_host(&ns_host, DOMAIN, Some(&ns_b));
+        assert!(other_ns.is_empty(), "{other_ns:?}");
+
+        // No client namespace (e.g. inbound path) -> visibility is not enforced.
+        let no_ns = store.get_headless_by_host(&ns_host, DOMAIN, None);
+        assert!(!no_ns.is_empty());
+
+        // A PUBLIC headless service stays resolvable from any namespace.
+        let pub_svc = make_service("headlesspublic", "ns-a", vec![], vec![]);
+        let pub_host = pub_svc.hostname.clone();
+        store.insert(pub_svc);
+        let public = store.get_headless_by_host(&pub_host, DOMAIN, Some(&ns_b));
+        assert!(!public.is_empty());
     }
 
     #[test]

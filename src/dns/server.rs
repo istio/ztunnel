@@ -454,6 +454,7 @@ impl Store {
                         &state.services.get_headless_by_host(
                             &strng::new(service_suffix),
                             &cluster_local_domain,
+                            Some(&client.namespace),
                         ),
                     ),
                     &client.namespace,
@@ -1289,6 +1290,22 @@ mod tests {
                 ..Default::default()
             },
             Case {
+                name: "visibility: headless pod FQDN in another namespace is forwarded",
+                host: "hidden-0.nslocal-headless.ns2.svc.cluster.local.",
+                expect_authoritative: false, // Forwarded — not visible to the NS1 client.
+                expect_code: ResponseCode::NXDomain,
+                ..Default::default()
+            },
+            Case {
+                name: "visibility: headless pod FQDN in the client namespace resolves",
+                host: "visible-0.nslocalsame-headless.ns1.svc.cluster.local.",
+                expect_answers: vec![a(
+                    n("visible-0.nslocalsame-headless.ns1.svc.cluster.local."),
+                    ipv4("41.41.41.41"),
+                )],
+                ..Default::default()
+            },
+            Case {
                 name: "success: k8s host - non local namespace - name.namespace.svc",
                 host: "example.ns2.svc.",
                 expect_answers: vec![a(n("example.ns2.svc."), ipv4("10.10.10.10"))],
@@ -1958,6 +1975,16 @@ mod tests {
             // Headless services.
             // TODO: test and support subdomain format (https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/#pod-s-hostname-and-subdomain-fields)
             xds_service("headless", NS1, &[]),
+            // Namespace-scoped headless services. Neither the hostname nor the pod FQDNs of the
+            // NS2 one may resolve for the NS1 client; the NS1 one resolves normally.
+            with_visibility(
+                XdsVisibility::Namespace,
+                xds_service("nslocal-headless", NS2, &[]),
+            ),
+            with_visibility(
+                XdsVisibility::Namespace,
+                xds_service("nslocalsame-headless", NS1, &[]),
+            ),
             xds_external_service("headless.example.com", &[]),
             xds_external_service("headless-no-endpoints.example.com", &[]),
             headless_ipv6,
@@ -1998,6 +2025,23 @@ mod tests {
                 &NW1,
                 &[format!("{}/{}", NS1, kube_fqdn("headless-ipv6", NS1)).as_str()],
                 &[ip("33.33.33.33"), ip("2001:db8::33")],
+            ),
+            // Workloads backing the namespace-scoped headless services.
+            xds_workload(
+                "hidden-0",
+                NS2,
+                "nslocal-headless.hidden-0.ns2.svc.cluster.local",
+                &NW1,
+                &[format!("{}/{}", NS2, kube_fqdn("nslocal-headless", NS2)).as_str()],
+                &[ip("40.40.40.40")],
+            ),
+            xds_workload(
+                "visible-0",
+                NS1,
+                "nslocalsame-headless.visible-0.ns1.svc.cluster.local",
+                &NW1,
+                &[format!("{}/{}", NS1, kube_fqdn("nslocalsame-headless", NS1)).as_str()],
+                &[ip("41.41.41.41")],
             ),
         ];
 
