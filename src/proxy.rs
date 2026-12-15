@@ -479,9 +479,9 @@ pub enum Error {
     NoValidDestination(Box<Workload>),
 
     #[error(
-        "workload {0} accepts only legacy istio mTLS, which ztunnel cannot send; refusing to send plaintext"
+        "workload {0} requires mTLS, which ztunnel cannot satisfy for its tunnel protocol; refusing to send plaintext"
     )]
-    UnsupportedLegacyIstioMtls(Box<Workload>),
+    MtlsRequired(Box<Workload>),
 
     #[error("no healthy upstream: {0}")]
     NoHealthyUpstream(SocketAddr),

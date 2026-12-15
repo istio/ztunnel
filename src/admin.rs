@@ -841,6 +841,7 @@ mod tests {
                 hbone_mtls_port: 15008,
             }),
             tunnel_protocol: Default::default(),
+            require_mtls: false,
             network_mode: Default::default(),
             uid: "uid".to_string(),
             name: "name".to_string(),
