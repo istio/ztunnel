@@ -204,8 +204,8 @@ pub trait ResizeBufRead {
     fn resize(self: Pin<&mut Self>, new_size: usize);
 }
 
-// Initially we create a 3 KiB buffer for each connection so larger first writes, such as
-// post-quantum TLS ClientHellos (~1.5-2 KiB with X25519MLKEM768), are forwarded without splitting.
+// Initially we create a 3 KiB buffer for each connection to accommodate larger first writes
+// within the initial read buffer.
 // Note currently there are 3 buffers per connection.
 // Outbound: downstream to app. Upstream HBONE is optimized to avoid.
 // Inbound: downstream HBONE, upstream to app. Downstream HBONE can be optimized, but is not yet.
@@ -956,7 +956,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn initial_write_forwards_pqc_client_hello_without_splitting() {
+    async fn initial_read_returns_full_payload() {
         initialize_telemetry();
         let (mut client, downstream) = tokio::io::duplex(8192);
         let (mut server, upstream) = tokio::io::duplex(8192);
@@ -966,7 +966,7 @@ pub(crate) mod tests {
             copy_bidirectional(downstream, upstream, &cr).await
         });
 
-        let payload = vec![0x16u8; 2048];
+        let payload = vec![0xabu8; 2048];
         client.write_all(&payload).await.unwrap();
 
         let mut first_chunk = vec![0u8; 4096];
