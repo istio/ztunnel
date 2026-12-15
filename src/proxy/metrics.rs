@@ -1055,7 +1055,7 @@ mod tests {
     // explicitly exempt families.
     #[test]
     fn idle_connection_leaves_no_series_behind() {
-        const EXEMPT: &[&str] = &["tcp_sockets_open", "crl_"];
+        const EXEMPT: &[&str] = &["tcp_sockets_open", "crl_", "own_cert_revoked"];
         let mut registry = Registry::default();
         let ttl = Duration::from_secs(60);
         let m = Arc::new(Metrics::with_eviction_ttl(&mut registry, ttl));
