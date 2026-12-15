@@ -53,3 +53,8 @@ static PQC_ENABLED: LazyLock<bool> =
 #[allow(dead_code)]
 static TLS12_ENABLED: LazyLock<bool> =
     LazyLock::new(|| env::var("TLS12_ENABLED").unwrap_or_default() == "true");
+
+/// Set `ENABLE_EXTENDED_SPIFFE_IDS=false` to accept only canonical SPIFFE IDs, as before extended
+/// IDs were supported. istiod has the same switch for sidecars: `PILOT_ENABLE_EXTENDED_SPIFFE_IDS`.
+static EXTENDED_SPIFFE_IDS: LazyLock<bool> =
+    LazyLock::new(|| env::var("ENABLE_EXTENDED_SPIFFE_IDS").unwrap_or_default() != "false");

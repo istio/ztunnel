@@ -20,6 +20,7 @@ use std::hash::{Hash, RandomState};
 use std::str::FromStr;
 use std::sync::Arc;
 
+use crate::EXTENDED_SPIFFE_IDS;
 use crate::identity::metrics::{CertExpiryLabels, Metrics as IdentityMetrics};
 
 use crate::config::ProxyMode;
@@ -89,6 +90,12 @@ impl serde::Serialize for Identity {
 impl FromStr for Identity {
     type Err = Error;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Identity::parse(s, *EXTENDED_SPIFFE_IDS)
+    }
+}
+
+impl Identity {
+    fn parse(s: &str, extended: bool) -> Result<Self, Error> {
         const URI_PREFIX: &str = "spiffe://";
         const SERVICE_ACCOUNT: &str = "sa";
         const NAMESPACE: &str = "ns";
@@ -102,6 +109,9 @@ impl FromStr for Identity {
                 namespace: split[2].into(),
                 service_account: split[4].into(),
             });
+        }
+        if !extended {
+            return Err(Spiffe(s.to_string()));
         }
         // Comparing with `s` rejects IDs the `spiffe` crate normalizes, such as an upper-case
         // trust domain.
@@ -1786,6 +1796,19 @@ mod tests {
         assert_eq!(got.to_string(), s);
         assert_eq!(got.to_strng(), s);
         assert_eq!(serde_json::to_string(&got).unwrap(), format!("\"{s}\""));
+    }
+
+    #[test]
+    fn extended_identity_disabled() {
+        assert_matches!(
+            Identity::parse("spiffe://td/ns/n/sa/a", false),
+            Ok(Identity::Spiffe { .. })
+        );
+        assert_matches!(Identity::parse("spiffe://td/t/x/ns/n/sa/a", false), Err(_));
+        assert_matches!(
+            Identity::parse("spiffe://td/t/x/ns/n/sa/a", true),
+            Ok(Identity::Extended { .. })
+        );
     }
 
     #[test_case::test_case("spiffe://td/ns/n/sa/a", "spiffe://td/ns/n/sa/a", true; "canonical, same")]
