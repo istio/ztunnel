@@ -20,6 +20,7 @@ use std::hash::{Hash, RandomState};
 use std::str::FromStr;
 use std::sync::Arc;
 
+use crate::EXTENDED_SPIFFE_IDS;
 use crate::identity::metrics::{CertExpiryLabels, Metrics as IdentityMetrics};
 
 use crate::config::ProxyMode;
@@ -47,12 +48,27 @@ const CERT_REFRESH_FAILURE_RETRY_DELAY_MAX_INTERVAL: Duration = Duration::from_s
 /// Default trust domain to use if not otherwise specified.
 pub const DEFAULT_TRUST_DOMAIN: &str = "cluster.local";
 
+/// A SPIFFE identity.
+///
+/// Equality compares the full ID, so an extended ID does not equal the canonical ID of the same
+/// workload. Secure naming uses [`Identity::matches_expected`].
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Hash)]
 pub enum Identity {
+    /// The canonical ID `spiffe://<td>/ns/<ns>/sa/<sa>`.
     Spiffe {
         trust_domain: Strng,
         namespace: Strng,
         service_account: Strng,
+    },
+    /// A valid SPIFFE ID whose path has the segment `ns` once and the segment `sa` once, `ns`
+    /// first, each followed by its value, for example `spiffe://td/tenant/t1/ns/prod/sa/api`.
+    /// Other segments can be anything. `id` is the full ID. Only accepted from peers; ztunnel's
+    /// own identity is canonical.
+    Extended {
+        trust_domain: Strng,
+        namespace: Strng,
+        service_account: Strng,
+        id: Strng,
     },
 }
 
@@ -74,6 +90,12 @@ impl serde::Serialize for Identity {
 impl FromStr for Identity {
     type Err = Error;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Identity::parse(s, *EXTENDED_SPIFFE_IDS)
+    }
+}
+
+impl Identity {
+    fn parse(s: &str, extended: bool) -> Result<Self, Error> {
         const URI_PREFIX: &str = "spiffe://";
         const SERVICE_ACCOUNT: &str = "sa";
         const NAMESPACE: &str = "ns";
@@ -81,18 +103,51 @@ impl FromStr for Identity {
             return Err(Spiffe(s.to_string()));
         }
         let split: Vec<_> = s[URI_PREFIX.len()..].split('/').collect();
-        if split.len() != 5 {
+        if split.len() == 5 && split[1] == NAMESPACE && split[3] == SERVICE_ACCOUNT {
+            return Ok(Identity::Spiffe {
+                trust_domain: split[0].into(),
+                namespace: split[2].into(),
+                service_account: split[4].into(),
+            });
+        }
+        if !extended {
             return Err(Spiffe(s.to_string()));
         }
-        if split[1] != NAMESPACE || split[3] != SERVICE_ACCOUNT {
+        // Comparing with `s` rejects IDs the `spiffe` crate normalizes, such as an upper-case
+        // trust domain.
+        let parsed = spiffe::SpiffeId::new(s).map_err(|_| Spiffe(s.to_string()))?;
+        if parsed.to_string() != s || parsed.path().is_empty() {
             return Err(Spiffe(s.to_string()));
         }
-        Ok(Identity::Spiffe {
-            trust_domain: split[0].into(),
-            namespace: split[2].into(),
-            service_account: split[4].into(),
-        })
+        match workload_segments(parsed.path()) {
+            Some((ns, sa)) => Ok(Identity::Extended {
+                trust_domain: parsed.trust_domain_name().into(),
+                namespace: ns.into(),
+                service_account: sa.into(),
+                id: s.into(),
+            }),
+            None => Err(Spiffe(s.to_string())),
+        }
     }
+}
+
+/// The `ns` and `sa` values of an extended ID path. See [`Identity::Extended`].
+fn workload_segments(path: &str) -> Option<(&str, &str)> {
+    let mut segments = path.split('/').skip(1);
+    let (mut ns, mut sa) = (None, None);
+    while let Some(segment) = segments.next() {
+        let slot = match segment {
+            "ns" if sa.is_none() => &mut ns,
+            "sa" if ns.is_some() => &mut sa,
+            "ns" | "sa" => return None,
+            _ => continue,
+        };
+        let value = segments.next().filter(|v| !matches!(*v, "ns" | "sa"))?;
+        if slot.replace(value).is_some() {
+            return None;
+        }
+    }
+    Some((ns?, sa?))
 }
 
 impl fmt::Display for Identity {
@@ -106,6 +161,7 @@ impl fmt::Display for Identity {
                 f,
                 "spiffe://{trust_domain}/ns/{namespace}/sa/{service_account}"
             ),
+            Identity::Extended { id, .. } => f.write_str(id),
         }
     }
 }
@@ -126,12 +182,45 @@ impl Identity {
                 namespace,
                 service_account,
             } => strng::format!("spiffe://{trust_domain}/ns/{namespace}/sa/{service_account}"),
+            Identity::Extended { id, .. } => id.clone(),
         }
     }
 
-    pub fn trust_domain(&self) -> Strng {
+    pub fn trust_domain(&self) -> &Strng {
         match self {
-            Identity::Spiffe { trust_domain, .. } => trust_domain.clone(),
+            Identity::Spiffe { trust_domain, .. } | Identity::Extended { trust_domain, .. } => {
+                trust_domain
+            }
+        }
+    }
+
+    pub fn namespace(&self) -> &Strng {
+        match self {
+            Identity::Spiffe { namespace, .. } | Identity::Extended { namespace, .. } => namespace,
+        }
+    }
+
+    pub fn service_account(&self) -> &Strng {
+        match self {
+            Identity::Spiffe {
+                service_account, ..
+            }
+            | Identity::Extended {
+                service_account, ..
+            } => service_account,
+        }
+    }
+
+    /// Secure naming check of this peer identity. A canonical `expected` (from WDS) matches on
+    /// trust domain, namespace and service account; any other `expected` must be equal.
+    pub fn matches_expected(&self, expected: &Identity) -> bool {
+        match expected {
+            Identity::Spiffe { .. } => {
+                self.trust_domain() == expected.trust_domain()
+                    && self.namespace() == expected.namespace()
+                    && self.service_account() == expected.service_account()
+            }
+            _ => self == expected,
         }
     }
 }
@@ -1650,10 +1739,92 @@ mod tests {
                 service_account: "".into()
             })
         );
+        // The canonical form allows `ns` and `sa` as values.
+        assert_eq!(
+            Identity::from_str("spiffe://td/ns/sa/sa/b").ok(),
+            Some(Identity::Spiffe {
+                trust_domain: "td".into(),
+                namespace: "sa".into(),
+                service_account: "b".into(),
+            })
+        );
         assert_matches!(Identity::from_str("td/ns/ns/sa/sa"), Err(_));
         assert_matches!(Identity::from_str("spiffe://td/ns/ns/sa"), Err(_));
         assert_matches!(Identity::from_str("spiffe://td/ns/ns/sa/sa/"), Err(_));
         assert_matches!(Identity::from_str("spiffe://td/ns/ns/foobar/sa/"), Err(_));
+    }
+
+    // `want` is {td, ns, sa}, or `None` if rejected.
+    #[test_case::test_case("spiffe://td/tenant/t1/ns/prod/sa/api", Some(("td", "prod", "api")); "pair before")]
+    #[test_case::test_case("spiffe://td/tenant-1/ns/prod/sa/api", Some(("td", "prod", "api")); "segment before")]
+    #[test_case::test_case("spiffe://td/ns/prod/env/e1/sa/api", Some(("td", "prod", "api")); "pair between")]
+    #[test_case::test_case("spiffe://td/ns/prod/x/sa/api/y", Some(("td", "prod", "api")); "segments between and after")]
+    #[test_case::test_case("spiffe://td/ns/prod/sa/api/env/prod", Some(("td", "prod", "api")); "pair after")]
+    #[test_case::test_case("spiffe://td/sa/api/ns/prod", None; "sa before ns")]
+    #[test_case::test_case("spiffe://td/ns/a/ns/b/sa/api", None; "duplicate ns")]
+    #[test_case::test_case("spiffe://td/ns/prod/sa/a/sa/b", None; "duplicate sa")]
+    #[test_case::test_case("spiffe://td/team/ns/ns/prod/sa/api", None; "ns as a value")]
+    #[test_case::test_case("spiffe://td/ns/prod/sa/api/team/sa", None; "sa as a value")]
+    #[test_case::test_case("spiffe://td/x/ns/sa/sa/api", None; "ns value is sa")]
+    #[test_case::test_case("spiffe://td/x/ns/sa/api", None; "ns value is the sa segment")]
+    #[test_case::test_case("spiffe://td/tenant/t1/ns/prod", None; "no sa")]
+    #[test_case::test_case("spiffe://td/x/ns/prod/sa", None; "sa without value")]
+    #[test_case::test_case("spiffe://td/k/ns/v/sa", None; "ns and sa only as values")]
+    #[test_case::test_case("spiffe://td/actor/ws1/bot", None; "no ns or sa")]
+    #[test_case::test_case("spiffe://TD/t/x/ns/prod/sa/api", None; "upper-case trust domain")]
+    #[test_case::test_case("spiffe://td/t/../ns/prod/sa/api", None; "dot segment")]
+    #[test_case::test_case("spiffe://td/t/%41/ns/prod/sa/api", None; "percent encoding")]
+    #[test_case::test_case("spiffe://td:1/t/x/ns/prod/sa/api", None; "port")]
+    #[test_case::test_case("spiffe://td/t/x/ns/prod/sa/api/", None; "trailing slash")]
+    #[test_case::test_case("spiffe://td", None; "no path")]
+    fn extended_identity_from_string(s: &str, want: Option<(&str, &str, &str)>) {
+        let got = Identity::from_str(s);
+        let Some((td, ns, sa)) = want else {
+            assert_matches!(got, Err(_));
+            return;
+        };
+        let got = got.unwrap();
+        assert_eq!(
+            got,
+            Identity::Extended {
+                trust_domain: td.into(),
+                namespace: ns.into(),
+                service_account: sa.into(),
+                id: s.into(),
+            }
+        );
+        assert_eq!(got.to_string(), s);
+        assert_eq!(got.to_strng(), s);
+        assert_eq!(serde_json::to_string(&got).unwrap(), format!("\"{s}\""));
+    }
+
+    #[test]
+    fn extended_identity_disabled() {
+        assert_matches!(
+            Identity::parse("spiffe://td/ns/n/sa/a", false),
+            Ok(Identity::Spiffe { .. })
+        );
+        assert_matches!(Identity::parse("spiffe://td/t/x/ns/n/sa/a", false), Err(_));
+        assert_matches!(
+            Identity::parse("spiffe://td/t/x/ns/n/sa/a", true),
+            Ok(Identity::Extended { .. })
+        );
+    }
+
+    #[test_case::test_case("spiffe://td/ns/n/sa/a", "spiffe://td/ns/n/sa/a", true; "canonical, same")]
+    #[test_case::test_case("spiffe://td/t/1/ns/n/sa/a", "spiffe://td/ns/n/sa/a", true; "extended, canonical expectation")]
+    #[test_case::test_case("spiffe://td/t/1/ns/n/sa/a", "spiffe://td/ns/n/sa/b", false; "other service account")]
+    #[test_case::test_case("spiffe://td/t/1/ns/n/sa/a", "spiffe://td/ns/m/sa/a", false; "other namespace")]
+    #[test_case::test_case("spiffe://td/t/1/ns/n/sa/a", "spiffe://td2/ns/n/sa/a", false; "other trust domain")]
+    #[test_case::test_case("spiffe://td/t/1/ns/n/sa/a", "spiffe://td/t/1/ns/n/sa/a", true; "extended expectation, same")]
+    #[test_case::test_case("spiffe://td/t/2/ns/n/sa/a", "spiffe://td/t/1/ns/n/sa/a", false; "extended expectation, other pairs")]
+    #[test_case::test_case("spiffe://td/ns/n/sa/a", "spiffe://td/t/1/ns/n/sa/a", false; "canonical, extended expectation")]
+    fn identity_matches_expected(peer: &str, expected: &str, want: bool) {
+        let peer = Identity::from_str(peer).unwrap();
+        let expected = Identity::from_str(expected).unwrap();
+        assert_eq!(peer.matches_expected(&expected), want);
+        // Equality stays on the full ID.
+        assert_eq!(peer == expected, peer.to_string() == expected.to_string());
     }
 
     #[tokio::test(start_paused = true)]
