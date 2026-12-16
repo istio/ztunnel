@@ -16,10 +16,9 @@ use super::Error;
 
 #[allow(unused_imports)]
 use crate::PQC_ENABLED;
-use crate::TLS12_ENABLED;
 use crate::identity::{self, Identity};
+use crate::{MESH_CIPHER_SUITES, MESH_CIPHER_SUITES_VAR, TLS12_ENABLED, TLS12_ENABLED_VAR};
 
-use std::env;
 use std::fmt::Debug;
 use std::sync::LazyLock;
 
@@ -45,23 +44,6 @@ pub trait ServerCertProvider: Send + Sync + Clone {
 static TLS_VERSIONS_13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
 static TLS_VERSIONS_12_AND_13: &[&rustls::SupportedProtocolVersion] =
     &[&rustls::version::TLS13, &rustls::version::TLS12];
-
-fn select_tls_versions(
-    custom_suites: bool,
-    tls12_enabled: bool,
-) -> &'static [&'static rustls::SupportedProtocolVersion] {
-    if custom_suites && tls12_enabled {
-        tracing::warn!(
-            "TLS 1.2 disabled despite TLS12_ENABLED=true because MESH_CIPHER_SUITES is set; \
-             custom cipher suites are only supported with TLS 1.3"
-        );
-    }
-    if tls12_enabled && !custom_suites {
-        TLS_VERSIONS_12_AND_13
-    } else {
-        TLS_VERSIONS_13_ONLY
-    }
-}
 
 #[cfg(feature = "tls-aws-lc")]
 pub static CRYPTO_PROVIDER: &str = "tls-aws-lc";
@@ -117,35 +99,36 @@ const DEFAULT_TLS12_SUITES: &[CipherSuite] = &[
     CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
 ];
 
-fn parse_cipher_suites(val: &str) -> Vec<CipherSuite> {
-    let mut suites: Vec<CipherSuite> = Vec::new();
-    let mut unknown: Vec<&str> = Vec::new();
-    let mut any = false;
-    for name in val.split(',').map(str::trim).filter(|v| !v.is_empty()) {
-        any = true;
-        match SUPPORTED_CIPHER_SUITES.iter().find(|(n, _)| *n == name) {
-            Some((_, id)) if !suites.contains(id) => suites.push(*id),
-            Some(_) => {}
-            None if !unknown.contains(&name) => unknown.push(name),
-            None => {}
-        }
-    }
-    if !unknown.is_empty() {
-        tracing::warn!(
-            "unknown cipher suites {unknown:?}, ignoring. Expected names: {}",
-            SUPPORTED_CIPHER_SUITES
-                .iter()
-                .map(|(n, _)| *n)
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
-    if any && suites.is_empty() {
-        tracing::warn!("all configured cipher suites were unrecognized, falling back to defaults");
-    }
-    suites
+fn supported_names() -> String {
+    SUPPORTED_CIPHER_SUITES
+        .iter()
+        .map(|(n, _)| *n)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
+/// An empty value requests nothing, which leaves the defaults in place.
+pub(crate) fn parse_cipher_suites(val: &str) -> Result<Vec<CipherSuite>, String> {
+    let mut suites: Vec<CipherSuite> = Vec::new();
+    for name in val.split(',').map(str::trim).filter(|v| !v.is_empty()) {
+        let (_, id) = SUPPORTED_CIPHER_SUITES
+            .iter()
+            .find(|(n, _)| *n == name)
+            .ok_or_else(|| {
+                format!(
+                    "{MESH_CIPHER_SUITES_VAR}: unknown cipher suite {name:?}. Expected names: {}",
+                    supported_names()
+                )
+            })?;
+        if !suites.contains(id) {
+            suites.push(*id);
+        }
+    }
+    Ok(suites)
+}
+
+// boring's `default_suites` takes the provider's list as-is, leaving only tests calling this.
+#[cfg_attr(feature = "tls-boring", allow(dead_code))]
 fn find_suites_offered_by_provider(
     ids: &[CipherSuite],
     available: &[rustls::SupportedCipherSuite],
@@ -159,23 +142,27 @@ fn select_cipher_suites(
     requested: &[CipherSuite],
     available: &[rustls::SupportedCipherSuite],
     tls12_enabled: bool,
-) -> Vec<rustls::SupportedCipherSuite> {
+) -> Result<Vec<rustls::SupportedCipherSuite>, String> {
     if requested.is_empty() {
-        return default_suites(available, tls12_enabled);
+        return Ok(default_suites(available, tls12_enabled));
     }
-    let suites = find_suites_offered_by_provider(requested, available);
-    if suites.is_empty() {
-        tracing::warn!(
-            "none of the requested cipher suites is offered by the crypto provider, falling back to defaults"
-        );
-        return default_suites(available, tls12_enabled);
+    let mut suites = Vec::with_capacity(requested.len());
+    for id in requested {
+        let found = available.iter().find(|s| s.suite() == *id).ok_or_else(|| {
+            format!(
+                "{MESH_CIPHER_SUITES_VAR}: cipher suite {} is not offered by the \
+                 {CRYPTO_PROVIDER} crypto provider",
+                suite_name(*id)
+            )
+        })?;
+        suites.push(*found);
     }
     let names: Vec<_> = suites.iter().map(|s| suite_name(s.suite())).collect();
     tracing::info!(
-        "MESH_CIPHER_SUITES: applied cipher suites: {}",
+        "{MESH_CIPHER_SUITES_VAR}: applied cipher suites: {}",
         names.join(", ")
     );
-    suites
+    Ok(suites)
 }
 
 #[cfg(not(feature = "tls-boring"))]
@@ -209,33 +196,40 @@ fn default_suites(
 // In that case, and any future ones, it is critical to guard the code with appropriate `cfg` guards.
 
 #[cfg(feature = "tls-boring")]
-fn provider_with_suites(requested: &[CipherSuite], tls12_enabled: bool) -> CryptoProvider {
+fn provider_with_suites(
+    requested: &[CipherSuite],
+    tls12_enabled: bool,
+) -> Result<CryptoProvider, String> {
     // Due to 'fips-only' feature on the boring provider, this will use only AES_256_GCM_SHA384
     // and AES_128_GCM_SHA256
     let base = boring_rustls_provider::provider();
     // Only suites from the FIPS provider's own list can be selected (never added), and the
     // rest of the provider (kx groups, signature algorithms) is the FIPS default.
-    boring_rustls_provider::provider_with_ciphers(select_cipher_suites(
-        requested,
-        &base.cipher_suites,
-        tls12_enabled,
+    Ok(boring_rustls_provider::provider_with_ciphers(
+        select_cipher_suites(requested, &base.cipher_suites, tls12_enabled)?,
     ))
 }
 
 #[cfg(feature = "tls-ring")]
-fn provider_with_suites(requested: &[CipherSuite], tls12_enabled: bool) -> CryptoProvider {
+fn provider_with_suites(
+    requested: &[CipherSuite],
+    tls12_enabled: bool,
+) -> Result<CryptoProvider, String> {
     let base = rustls::crypto::ring::default_provider();
-    CryptoProvider {
-        cipher_suites: select_cipher_suites(requested, &base.cipher_suites, tls12_enabled),
+    Ok(CryptoProvider {
+        cipher_suites: select_cipher_suites(requested, &base.cipher_suites, tls12_enabled)?,
         ..base
-    }
+    })
 }
 
 #[cfg(feature = "tls-aws-lc")]
-fn provider_with_suites(requested: &[CipherSuite], tls12_enabled: bool) -> CryptoProvider {
+fn provider_with_suites(
+    requested: &[CipherSuite],
+    tls12_enabled: bool,
+) -> Result<CryptoProvider, String> {
     let base = rustls::crypto::aws_lc_rs::default_provider();
     let mut provider = CryptoProvider {
-        cipher_suites: select_cipher_suites(requested, &base.cipher_suites, tls12_enabled),
+        cipher_suites: select_cipher_suites(requested, &base.cipher_suites, tls12_enabled)?,
         ..base
     };
 
@@ -243,11 +237,14 @@ fn provider_with_suites(requested: &[CipherSuite], tls12_enabled: bool) -> Crypt
         provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768]
     }
 
-    provider
+    Ok(provider)
 }
 
 #[cfg(feature = "tls-openssl")]
-fn provider_with_suites(requested: &[CipherSuite], tls12_enabled: bool) -> CryptoProvider {
+fn provider_with_suites(
+    requested: &[CipherSuite],
+    tls12_enabled: bool,
+) -> Result<CryptoProvider, String> {
     let base = rustls_openssl::default_provider();
 
     let kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup> = if *PQC_ENABLED {
@@ -272,13 +269,14 @@ fn provider_with_suites(requested: &[CipherSuite], tls12_enabled: bool) -> Crypt
         ]
     };
 
-    CryptoProvider {
-        cipher_suites: select_cipher_suites(requested, &base.cipher_suites, tls12_enabled),
+    Ok(CryptoProvider {
+        cipher_suites: select_cipher_suites(requested, &base.cipher_suites, tls12_enabled)?,
         kx_groups,
         ..base
-    }
+    })
 }
 
+#[derive(Debug)]
 struct TlsSettings {
     versions: &'static [&'static rustls::SupportedProtocolVersion],
     provider: Arc<CryptoProvider>,
@@ -287,23 +285,31 @@ struct TlsSettings {
 
 /// Resolves the TLS versions and the crypto provider together; the provider holds only
 /// suites for the enabled versions.
-fn configure_tls(mesh_cipher_suites: Option<&str>, tls12_enabled: bool) -> TlsSettings {
-    let requested = mesh_cipher_suites
-        .map(parse_cipher_suites)
-        .unwrap_or_default();
-    let versions = select_tls_versions(!requested.is_empty(), tls12_enabled);
-    let tls12_enabled = versions.contains(&&rustls::version::TLS12);
-    let provider = provider_with_suites(&requested, tls12_enabled);
+fn configure_tls(requested: &[CipherSuite], tls12_enabled: bool) -> Result<TlsSettings, String> {
+    // Only TLS 1.3 suites can be named, so honouring both is impossible; erroring beats
+    // leaving the operator believing TLS 1.2 is still accepted.
+    if !requested.is_empty() && tls12_enabled {
+        return Err(format!(
+            "{TLS12_ENABLED_VAR}=true cannot be combined with {MESH_CIPHER_SUITES_VAR}: \
+             only TLS 1.3 cipher suites can be configured"
+        ));
+    }
+    let versions = if tls12_enabled {
+        TLS_VERSIONS_12_AND_13
+    } else {
+        TLS_VERSIONS_13_ONLY
+    };
+    let provider = provider_with_suites(requested, tls12_enabled)?;
     let cipher_suite_names = provider
         .cipher_suites
         .iter()
         .map(|s| suite_name(s.suite()))
         .collect();
-    TlsSettings {
+    Ok(TlsSettings {
         versions,
         provider: Arc::new(provider),
         cipher_suite_names,
-    }
+    })
 }
 
 // Built once per process, on first use: all inputs (the crypto backend, MESH_CIPHER_SUITES,
@@ -312,24 +318,33 @@ fn configure_tls(mesh_cipher_suites: Option<&str>, tls12_enabled: bool) -> TlsSe
 // example, `rustls_openssl::default_provider()` probes each default key exchange group by
 // generating and discarding a real key pair (inside the FIPS provider when FIPS is enabled,
 // since rustls-openssl 0.4.2).
-static TLS_SETTINGS: LazyLock<TlsSettings> = LazyLock::new(|| {
-    configure_tls(
-        env::var("MESH_CIPHER_SUITES").ok().as_deref(),
-        *TLS12_ENABLED,
-    )
+static TLS_SETTINGS: LazyLock<Result<TlsSettings, String>> = LazyLock::new(|| {
+    let requested = MESH_CIPHER_SUITES.as_ref().map_err(Clone::clone)?;
+    configure_tls(requested, *TLS12_ENABLED)
 });
 
+/// Called once from `construct_config`; the accessors below rely on it having been checked.
+pub fn validate() -> Result<(), String> {
+    TLS_SETTINGS.as_ref().map(|_| ()).map_err(Clone::clone)
+}
+
+fn settings() -> &'static TlsSettings {
+    TLS_SETTINGS
+        .as_ref()
+        .expect("TLS settings are validated by construct_config at startup")
+}
+
 pub fn tls_versions() -> &'static [&'static rustls::SupportedProtocolVersion] {
-    TLS_SETTINGS.versions
+    settings().versions
 }
 
 pub(super) fn provider() -> Arc<CryptoProvider> {
-    TLS_SETTINGS.provider.clone()
+    settings().provider.clone()
 }
 
 /// Cipher suites in effect, by IANA name.
 pub fn cipher_suites() -> &'static [String] {
-    &TLS_SETTINGS.cipher_suite_names
+    &settings().cipher_suite_names
 }
 
 /// rustls prefixes TLS 1.3 suite names with `TLS13_`; IANA names use `TLS_`.
@@ -538,9 +553,9 @@ pub mod tests {
     }
 
     use super::{
-        CRYPTO_PROVIDER, SUPPORTED_CIPHER_SUITES, configure_tls, find_suites_offered_by_provider,
-        parse_cipher_suites, provider, provider_with_suites, select_cipher_suites,
-        select_tls_versions, suite_name,
+        CRYPTO_PROVIDER, MESH_CIPHER_SUITES, MESH_CIPHER_SUITES_VAR, SUPPORTED_CIPHER_SUITES,
+        TLS12_ENABLED_VAR, configure_tls, find_suites_offered_by_provider, parse_cipher_suites,
+        provider, provider_with_suites, select_cipher_suites, suite_name,
     };
     #[cfg(not(feature = "tls-boring"))]
     use super::{DEFAULT_TLS12_SUITES, DEFAULT_TLS13_SUITES};
@@ -566,12 +581,33 @@ pub mod tests {
         suites.iter().map(|s| s.suite()).collect()
     }
 
+    fn selected(
+        requested: &[CipherSuite],
+        available: &[SupportedCipherSuite],
+        tls12_enabled: bool,
+    ) -> Vec<CipherSuite> {
+        ids(&select_cipher_suites(requested, available, tls12_enabled).unwrap())
+    }
+
+    fn suites_of(requested: &[CipherSuite], tls12_enabled: bool) -> Vec<CipherSuite> {
+        ids(&provider_with_suites(requested, tls12_enabled)
+            .unwrap()
+            .cipher_suites)
+    }
+
     // What the env var of this test run requests, as `TLS_SETTINGS` sees it.
     fn env_requested() -> Vec<CipherSuite> {
-        std::env::var("MESH_CIPHER_SUITES")
-            .ok()
-            .map(|v| parse_cipher_suites(&v))
-            .unwrap_or_default()
+        MESH_CIPHER_SUITES
+            .clone()
+            .expect("test run has a valid MESH_CIPHER_SUITES")
+    }
+
+    fn parsed(val: &str) -> Vec<CipherSuite> {
+        parse_cipher_suites(val).unwrap()
+    }
+
+    fn parse_error(val: &str) -> String {
+        parse_cipher_suites(val).unwrap_err()
     }
 
     #[cfg(feature = "tls-boring")]
@@ -582,7 +618,7 @@ pub mod tests {
     #[test]
     fn comma_separated() {
         assert_eq!(
-            parse_cipher_suites("TLS_AES_256_GCM_SHA384,TLS_AES_128_GCM_SHA256"),
+            parsed("TLS_AES_256_GCM_SHA384,TLS_AES_128_GCM_SHA256"),
             vec![AES256, AES128]
         );
     }
@@ -590,7 +626,7 @@ pub mod tests {
     #[test]
     fn whitespace_trimmed() {
         assert_eq!(
-            parse_cipher_suites("  TLS_AES_256_GCM_SHA384 , TLS_AES_128_GCM_SHA256  "),
+            parsed("  TLS_AES_256_GCM_SHA384 , TLS_AES_128_GCM_SHA256  "),
             vec![AES256, AES128]
         );
     }
@@ -598,44 +634,47 @@ pub mod tests {
     #[test]
     fn empty_entries_filtered() {
         assert_eq!(
-            parse_cipher_suites("TLS_AES_256_GCM_SHA384,,, ,TLS_AES_128_GCM_SHA256"),
+            parsed("TLS_AES_256_GCM_SHA384,,, ,TLS_AES_128_GCM_SHA256"),
             vec![AES256, AES128]
         );
     }
 
     #[test]
     fn empty_string_produces_empty_vec() {
-        assert!(parse_cipher_suites("").is_empty());
+        assert!(parsed("").is_empty());
     }
 
     #[test]
     fn only_commas_produces_empty_vec() {
-        assert!(parse_cipher_suites(",,,").is_empty());
+        assert!(parsed(",,,").is_empty());
     }
 
     #[test]
-    fn unknown_suites_filtered() {
-        assert_eq!(
-            parse_cipher_suites("TLS_AES_256_GCM_SHA384,TLS_BOGUS,TLS_AES_128_GCM_SHA256"),
-            vec![AES256, AES128]
-        );
+    fn unknown_suite_is_an_error() {
+        let err = parse_error("TLS_AES_256_GCM_SHA384,TLS_BOGUS,TLS_AES_128_GCM_SHA256");
+        assert!(err.contains("TLS_BOGUS"), "{err}");
+        // The message tells the operator what to write instead.
+        assert!(err.contains("TLS_AES_256_GCM_SHA384"), "{err}");
     }
 
     #[test]
-    fn all_unknown_produces_empty_vec() {
-        assert!(parse_cipher_suites("TLS_BOGUS,TLS_FAKE").is_empty());
+    fn all_unknown_is_an_error() {
+        assert!(parse_error("TLS_BOGUS,TLS_FAKE").contains("TLS_BOGUS"));
     }
 
     #[test]
     fn tls12_suite_rejected() {
-        assert!(parse_cipher_suites("TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384").is_empty());
+        assert!(
+            parse_error("TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384")
+                .contains("TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384")
+        );
     }
 
     #[cfg(not(feature = "tls-boring"))]
     #[test]
     fn chacha20_accepted() {
         assert_eq!(
-            parse_cipher_suites("TLS_CHACHA20_POLY1305_SHA256,TLS_AES_128_GCM_SHA256"),
+            parsed("TLS_CHACHA20_POLY1305_SHA256,TLS_AES_128_GCM_SHA256"),
             vec![CHACHA20, AES128]
         );
     }
@@ -648,23 +687,21 @@ pub mod tests {
                 .iter()
                 .any(|(_, id)| *id == CHACHA20)
         );
-        assert_eq!(
-            parse_cipher_suites("TLS_CHACHA20_POLY1305_SHA256,TLS_AES_128_GCM_SHA256"),
-            vec![AES128]
+        assert!(
+            parse_error("TLS_CHACHA20_POLY1305_SHA256,TLS_AES_128_GCM_SHA256")
+                .contains("TLS_CHACHA20_POLY1305_SHA256")
         );
     }
 
     #[test]
     fn names_are_case_sensitive() {
-        assert!(parse_cipher_suites("tls_aes_256_gcm_sha384").is_empty());
+        assert!(parse_error("tls_aes_256_gcm_sha384").contains("tls_aes_256_gcm_sha384"));
     }
 
     #[test]
     fn duplicates_removed() {
         assert_eq!(
-            parse_cipher_suites(
-                "TLS_AES_256_GCM_SHA384,TLS_AES_128_GCM_SHA256,TLS_AES_256_GCM_SHA384"
-            ),
+            parsed("TLS_AES_256_GCM_SHA384,TLS_AES_128_GCM_SHA256,TLS_AES_256_GCM_SHA384"),
             vec![AES256, AES128]
         );
     }
@@ -714,11 +751,7 @@ pub mod tests {
     #[test]
     fn preserves_configured_order() {
         assert_eq!(
-            ids(&select_cipher_suites(
-                &[AES128, AES256],
-                &available(),
-                false
-            )),
+            selected(&[AES128, AES256], &available(), false),
             vec![AES128, AES256]
         );
     }
@@ -727,12 +760,9 @@ pub mod tests {
     #[cfg(not(feature = "tls-boring"))]
     #[test]
     fn default_suites_unchanged() {
+        assert_eq!(selected(&[], &available(), false), vec![AES256, AES128]);
         assert_eq!(
-            ids(&select_cipher_suites(&[], &available(), false)),
-            vec![AES256, AES128]
-        );
-        assert_eq!(
-            ids(&select_cipher_suites(&[], &available(), true)),
+            selected(&[], &available(), true),
             vec![
                 AES256,
                 AES128,
@@ -746,57 +776,50 @@ pub mod tests {
 
     #[cfg(not(feature = "tls-boring"))]
     #[test]
-    fn falls_back_to_defaults() {
+    fn suite_missing_from_provider_is_an_error() {
         let without_aes128: Vec<_> = available()
             .into_iter()
             .filter(|s| s.suite() != AES128)
             .collect();
         for tls12_enabled in [false, true] {
-            let defaults = |tls13: &[CipherSuite]| -> Vec<CipherSuite> {
-                if tls12_enabled {
-                    tls13.iter().chain(DEFAULT_TLS12_SUITES).copied().collect()
-                } else {
-                    tls13.to_vec()
-                }
-            };
-            assert_eq!(
-                ids(&select_cipher_suites(&[], &available(), tls12_enabled)),
-                defaults(&[AES256, AES128])
-            );
-            assert_eq!(
-                ids(&select_cipher_suites(
-                    &[AES128],
-                    &without_aes128,
-                    tls12_enabled
-                )),
-                defaults(&[AES256])
-            );
+            let err = select_cipher_suites(&[AES256, AES128], &without_aes128, tls12_enabled)
+                .unwrap_err();
+            assert!(err.contains("TLS_AES_128_GCM_SHA256"), "{err}");
+            assert!(!err.contains("TLS_AES_256_GCM_SHA384"), "{err}");
         }
     }
 
     #[cfg(not(feature = "tls-boring"))]
     #[test]
     fn chacha20_offered_only_when_configured() {
-        assert_eq!(
-            ids(&select_cipher_suites(&[CHACHA20], &available(), false)),
-            vec![CHACHA20]
-        );
-        assert!(!ids(&select_cipher_suites(&[], &available(), false)).contains(&CHACHA20));
+        assert_eq!(selected(&[CHACHA20], &available(), false), vec![CHACHA20]);
+        assert!(!selected(&[], &available(), false).contains(&CHACHA20));
     }
 
     #[test]
     fn tls_versions_selection() {
         use rustls::version::{TLS12, TLS13};
-        let v = |custom, tls12| -> Vec<_> {
-            select_tls_versions(custom, tls12)
+        let v = |suites, tls12| -> Vec<_> {
+            configure_tls(suites, tls12)
+                .unwrap()
+                .versions
                 .iter()
                 .map(|v| v.version)
                 .collect()
         };
-        assert_eq!(v(false, false), vec![TLS13.version]);
-        assert_eq!(v(false, true), vec![TLS13.version, TLS12.version]);
-        assert_eq!(v(true, false), vec![TLS13.version]);
-        assert_eq!(v(true, true), vec![TLS13.version]);
+        assert_eq!(v(&[], false), vec![TLS13.version]);
+        // Nothing requested means "unset", so it does not conflict with TLS 1.2.
+        assert_eq!(v(&[], true), vec![TLS13.version, TLS12.version]);
+        assert_eq!(v(&[AES128], false), vec![TLS13.version]);
+    }
+
+    #[test]
+    fn tls12_with_cipher_suites_is_an_error() {
+        let err = configure_tls(&[AES128], true).unwrap_err();
+        assert!(
+            err.contains(TLS12_ENABLED_VAR) && err.contains(MESH_CIPHER_SUITES_VAR),
+            "{err}"
+        );
     }
 
     #[test]
@@ -813,17 +836,11 @@ pub mod tests {
 
     #[test]
     fn provider_applies_configured_suites() {
-        assert_eq!(
-            ids(&provider_with_suites(&[AES128, AES256], false).cipher_suites),
-            vec![AES128, AES256]
-        );
-        assert_eq!(
-            ids(&provider_with_suites(&[AES256], false).cipher_suites),
-            vec![AES256]
-        );
+        assert_eq!(suites_of(&[AES128, AES256], false), vec![AES128, AES256]);
+        assert_eq!(suites_of(&[AES256], false), vec![AES256]);
         #[cfg(not(feature = "tls-boring"))]
         assert_eq!(
-            ids(&provider_with_suites(&[CHACHA20, AES256], false).cipher_suites),
+            suites_of(&[CHACHA20, AES256], false),
             vec![CHACHA20, AES256]
         );
     }
@@ -832,7 +849,7 @@ pub mod tests {
     fn provider_uses_mesh_cipher_suites() {
         let requested = env_requested();
         let expected = if requested.is_empty() {
-            ids(&provider_with_suites(&[], *crate::TLS12_ENABLED).cipher_suites)
+            suites_of(&[], *crate::TLS12_ENABLED)
         } else {
             requested
         };
@@ -859,25 +876,20 @@ pub mod tests {
 
     #[test]
     fn provider_holds_only_enabled_versions() {
-        for requested in [None, Some("TLS_AES_128_GCM_SHA256")] {
-            for tls12_enabled in [false, true] {
-                let settings = configure_tls(requested, tls12_enabled);
-                assert!(!settings.provider.cipher_suites.is_empty());
-                for suite in &settings.provider.cipher_suites {
-                    assert!(
-                        settings.versions.contains(&suite.version()),
-                        "{:?} held but its TLS version is disabled",
-                        suite.suite()
-                    );
-                }
+        // TLS 1.2 and named suites cannot be combined, so the enabled combinations are these.
+        for (requested, tls12_enabled) in
+            [(&[][..], false), (&[][..], true), (&[AES128][..], false)]
+        {
+            let settings = configure_tls(requested, tls12_enabled).unwrap();
+            assert!(!settings.provider.cipher_suites.is_empty());
+            for suite in &settings.provider.cipher_suites {
+                assert!(
+                    settings.versions.contains(&suite.version()),
+                    "{:?} held but its TLS version is disabled",
+                    suite.suite()
+                );
             }
         }
-    }
-
-    #[test]
-    fn invalid_request_keeps_tls12() {
-        let settings = configure_tls(Some("TLS_BOGUS"), true);
-        assert!(settings.versions.contains(&&rustls::version::TLS12));
     }
 
     #[cfg(feature = "tls-boring")]
@@ -890,7 +902,7 @@ pub mod tests {
             vec![AES256, AES128],
             vec![AES128, AES256],
         ] {
-            let provider = provider_with_suites(&configured, false);
+            let provider = provider_with_suites(&configured, false).unwrap();
             assert_eq!(ids(&provider.cipher_suites), configured);
             for suite in &provider.cipher_suites {
                 assert!(fips.contains(suite), "{:?} not in FIPS list", suite.suite());
@@ -901,25 +913,17 @@ pub mod tests {
     #[cfg(feature = "tls-boring")]
     #[test]
     fn unset_is_fips_default() {
-        assert_eq!(
-            ids(&provider_with_suites(&[], true).cipher_suites),
-            ids(&fips_default().cipher_suites)
-        );
-        assert_eq!(
-            ids(&provider_with_suites(&[], false).cipher_suites),
-            vec![AES256, AES128]
-        );
+        assert_eq!(suites_of(&[], true), ids(&fips_default().cipher_suites));
+        assert_eq!(suites_of(&[], false), vec![AES256, AES128]);
     }
 
     #[cfg(feature = "tls-boring")]
     #[test]
-    fn nothing_offered_falls_back_to_fips_default() {
+    fn suite_outside_fips_list_is_an_error() {
         // Bypasses the parser: suites outside the FIPS list must never be applied.
         for tls12_enabled in [false, true] {
-            assert_eq!(
-                ids(&provider_with_suites(&[CHACHA20], tls12_enabled).cipher_suites),
-                ids(&provider_with_suites(&[], tls12_enabled).cipher_suites)
-            );
+            let err = provider_with_suites(&[CHACHA20], tls12_enabled).unwrap_err();
+            assert!(err.contains("TLS13_CHACHA20_POLY1305_SHA256"), "{err}");
         }
     }
 
@@ -927,7 +931,7 @@ pub mod tests {
     #[test]
     fn only_cipher_suites_differ_from_fips_default() {
         use rustls::crypto::CryptoProvider;
-        let custom = provider_with_suites(&[AES256], false);
+        let custom = provider_with_suites(&[AES256], false).unwrap();
         let fips = fips_default();
         let kx = |p: &CryptoProvider| -> Vec<_> { p.kx_groups.iter().map(|g| g.name()).collect() };
         assert_eq!(kx(&custom), kx(&fips));
@@ -1012,7 +1016,7 @@ pub mod tests {
         );
 
         let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            provider_with_suites(server_suites, false),
+            provider_with_suites(server_suites, false).unwrap(),
         ))
         .with_protocol_versions(tls13)
         .unwrap()
@@ -1023,7 +1027,7 @@ pub mod tests {
         )
         .unwrap();
 
-        let client_provider = Arc::new(provider_with_suites(client_suites, false));
+        let client_provider = Arc::new(provider_with_suites(client_suites, false).unwrap());
         let client_config = rustls::ClientConfig::builder_with_provider(client_provider.clone())
             .with_protocol_versions(tls13)
             .unwrap()

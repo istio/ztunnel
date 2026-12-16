@@ -62,14 +62,16 @@ Accepted names:
 
 When set, the specified suites **replace** the defaults entirely. Input order is preserved and is used as
 ztunnel's preference when it acts as the TLS client; as a server, ztunnel follows the client's preference.
-Unrecognized names are logged as warnings and skipped. If all names are unrecognized, the defaults are used.
+An empty value means unset, so the defaults apply.
 
-When at least one valid suite is configured, only TLS 1.3 is used, even if `TLS12_ENABLED=true` (a warning is logged).
+Any other unrecognized name makes ztunnel exit at startup rather than silently fall back to suites the operator
+did not choose. Only TLS 1.3 suites can be named, so setting both `MESH_CIPHER_SUITES` and `TLS12_ENABLED=true`
+is also rejected at startup; unset one of them.
 
 The setting applies to all TLS connections made by ztunnel: inbound and outbound HBONE, and the control plane connection to istiod.
 
 With the `boring` provider, the suites are selected from the FIPS provider's own suite list, so FIPS suites can be
-removed or reordered but never added; `TLS_CHACHA20_POLY1305_SHA256` is not accepted.
+removed or reordered but never added; `TLS_CHACHA20_POLY1305_SHA256` is rejected.
 
 All ztunnel instances in a mesh should use the same value; instances without a suite in common cannot connect to each other.
 Change the value in steps that always leave every pair of instances one suite in common, and let each step finish rolling
@@ -87,7 +89,7 @@ suites, so the first intermediate value has to include those. Moving a mesh that
 
 Once every instance reads the variable, later changes need only the middle step: old suites plus new, then new alone.
 
-The suites in effect are visible, by the same names, in the `/config_dump` admin endpoint under `meshTls.cipherSuites`.
+The suites in effect are visible, by the same names, in the `/config_dump` admin endpoint under `config.meshTls.cipherSuites`.
 
 #### `boring` FIPS
 

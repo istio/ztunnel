@@ -822,6 +822,9 @@ pub fn construct_config(pc: ProxyConfig) -> Result<Config, Error> {
         _ => (None, None),
     };
 
+    // Reject an unusable MESH_CIPHER_SUITES / TLS12_ENABLED combination at startup.
+    crate::tls::validate().map_err(Error::InvalidState)?;
+
     validate_config(Config {
         proxy: parse_default(ENABLE_PROXY, true)?,
         // Enable by default; running the server is not an issue, clients still need to opt-in to sending their
