@@ -339,13 +339,14 @@ where
         return Err(aborted_result(res, translate_error));
     }
     done.store(true, Ordering::Relaxed);
-    // Let the other direction know, it may be waiting on its reader
-    tokio::task::yield_now().await;
     let res = ignore_io_errors(res).map_err(translate_error);
     trace!(?res, "{name}");
+    // Shut down before yielding, otherwise the FIN may occur too late.
     let shutdown = ignore_shutdown_errors(shutdown(writer).await)
         .map_err(translate_error)
         .map_err(|e| proxy::Error::ShutdownError(Box::new(e)));
+    // Let the other direction know, it may be waiting on its reader
+    tokio::task::yield_now().await;
     Ok(shutdown.and(res))
 }
 
@@ -936,6 +937,33 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(!downstream_shutdown.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn upstream_eof_shuts_down_downstream_without_yielding() {
+        let downstream_shutdown = std::sync::Arc::new(AtomicBool::new(false));
+        // The app has not closed, so its side reads nothing.
+        let downstream = Side(
+            ReadOnce(None),
+            RecordingWriter {
+                reset_on_write: false,
+                reset_on_shutdown: false,
+                shutdown: downstream_shutdown.clone(),
+            },
+        );
+        let upstream = Side(
+            ReadOnce(Some(Bytes::new())),
+            RecordingWriter {
+                reset_on_write: false,
+                reset_on_shutdown: false,
+                shutdown: Default::default(),
+            },
+        );
+        let cr = connection_result();
+        let mut copy = std::pin::pin!(copy_bidirectional(downstream, upstream, &cr));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(copy.as_mut().poll(&mut cx).is_pending());
+        assert!(downstream_shutdown.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
