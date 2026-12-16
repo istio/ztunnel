@@ -89,6 +89,9 @@ impl CsrOptions {
 
     /// # Errors
     /// Returns an error if the algorithm is unsupported by this build or key/CSR generation fails.
+    ///
+    /// # Panics
+    /// Panics if the PEM-encoded CSR is not UTF-8, which PEM output always is.
     #[cfg(feature = "tls-boring")]
     pub fn generate_for(&self, algorithm: KeyAlgorithm) -> Result<CertSign, Error> {
         use boring::ec::{EcGroup, EcKey};
@@ -184,6 +187,9 @@ impl CsrOptions {
 
     /// # Errors
     /// Returns an error if the algorithm is unsupported by this build or key/CSR generation fails.
+    ///
+    /// # Panics
+    /// Panics if the PEM-encoded CSR is not UTF-8, which PEM output always is.
     #[cfg(feature = "tls-openssl")]
     pub fn generate_for(&self, algorithm: KeyAlgorithm) -> Result<CertSign, Error> {
         use openssl::ec::{EcGroup, EcKey};

@@ -127,6 +127,9 @@ pub fn generate_test_certs_with_root(
 }
 
 /// Like `generate_test_certs_with_root`, but the leaf uses the given PKCS#8 PEM key.
+///
+/// # Panics
+/// Panics if `ca_key` or `leaf_key` is not a valid PEM key, or signing fails.
 pub fn generate_test_certs_with_key(
     id: &TestIdentity,
     not_before: SystemTime,
