@@ -54,6 +54,8 @@ pub enum Error {
     UnknownWorkload(Arc<WorkloadInfo>),
     #[error("the identity is no longer needed")]
     Forgotten,
+    #[error("the issuer returned an expired certificate")]
+    ExpiredCertificate,
     #[error("BUG: identity requested {0}, but only allowed {1:?}")]
     BugInvalidIdentityRequest(Identity, Arc<WorkloadInfo>),
     #[error("BUG: per-identity CA received a workload-keyed fetch: {0}")]
