@@ -1119,6 +1119,12 @@ pub enum WorkloadError {
     ByteAddressParse(usize),
     #[error("invalid cidr: {0}")]
     PrefixParse(#[from] ipnet::PrefixLenError),
+    #[error("invalid cidr prefix length: {0}")]
+    PrefixLengthParse(u32),
+    #[error("invalid port: {0}")]
+    PortParse(u32),
+    #[error("string match has no match type")]
+    MissingStringMatchType,
     #[error("unknown enum: {0}")]
     EnumParse(String),
     #[error("nonempty gateway address is missing address")]

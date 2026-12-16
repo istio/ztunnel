@@ -367,59 +367,50 @@ impl TryFrom<XdsRbac> for Authorization {
     }
 }
 
+// A match entry that does not survive conversion loosens the policy: matches_internal reads an
+// empty positive list as "no match declared" and an empty negative list as "nothing excluded", so
+// dropping the only entry of `namespaces` turns "from namespace foo" into "from any namespace".
+// Truncating is just as bad: it matches a value the policy never named. The helpers below fail
+// instead, which rejects the whole Authorization the way an unknown scope or action already does.
+fn string_matches(matches: &[XdsStringMatch]) -> Result<Vec<StringMatch>, WorkloadError> {
+    matches
+        .iter()
+        .map(|m| Option::<StringMatch>::from(m).ok_or(WorkloadError::MissingStringMatchType))
+        .collect()
+}
+
+fn ip_matches(addresses: &[XdsAddress]) -> Result<Vec<IpNet>, WorkloadError> {
+    addresses.iter().map(IpNet::try_from).collect()
+}
+
+fn port_matches(ports: &[u32]) -> Result<Vec<u16>, WorkloadError> {
+    ports
+        .iter()
+        .map(|p| u16::try_from(*p).map_err(|_| WorkloadError::PortParse(*p)))
+        .collect()
+}
+
 impl TryFrom<&Match> for RbacMatch {
     type Error = WorkloadError;
 
     fn try_from(resource: &Match) -> Result<Self, Self::Error> {
         Ok(RbacMatch {
-            namespaces: resource.namespaces.iter().filter_map(From::from).collect(),
-            not_namespaces: resource
-                .not_namespaces
-                .iter()
-                .filter_map(From::from)
-                .collect(),
+            namespaces: string_matches(&resource.namespaces)?,
+            not_namespaces: string_matches(&resource.not_namespaces)?,
             service_accounts: resource.service_accounts.iter().map(From::from).collect(),
             not_service_accounts: resource
                 .not_service_accounts
                 .iter()
                 .map(From::from)
                 .collect(),
-            principals: resource.principals.iter().filter_map(From::from).collect(),
-            not_principals: resource
-                .not_principals
-                .iter()
-                .filter_map(From::from)
-                .collect(),
-            source_ips: resource
-                .source_ips
-                .iter()
-                .filter_map(|a| a.try_into().ok())
-                .collect(),
-            not_source_ips: resource
-                .not_source_ips
-                .iter()
-                .filter_map(|a| a.try_into().ok())
-                .collect(),
-            destination_ips: resource
-                .destination_ips
-                .iter()
-                .filter_map(|a| a.try_into().ok())
-                .collect(),
-            not_destination_ips: resource
-                .not_destination_ips
-                .iter()
-                .filter_map(|a| a.try_into().ok())
-                .collect(),
-            destination_ports: resource
-                .destination_ports
-                .iter()
-                .map(|p| *p as u16)
-                .collect(),
-            not_destination_ports: resource
-                .not_destination_ports
-                .iter()
-                .map(|p| *p as u16)
-                .collect(),
+            principals: string_matches(&resource.principals)?,
+            not_principals: string_matches(&resource.not_principals)?,
+            source_ips: ip_matches(&resource.source_ips)?,
+            not_source_ips: ip_matches(&resource.not_source_ips)?,
+            destination_ips: ip_matches(&resource.destination_ips)?,
+            not_destination_ips: ip_matches(&resource.not_destination_ips)?,
+            destination_ports: port_matches(&resource.destination_ports)?,
+            not_destination_ports: port_matches(&resource.not_destination_ports)?,
         })
     }
 }
@@ -427,10 +418,9 @@ impl TryFrom<&Match> for RbacMatch {
 impl TryFrom<&XdsAddress> for IpNet {
     type Error = WorkloadError;
     fn try_from(resource: &XdsAddress) -> Result<Self, Self::Error> {
-        Ok(IpNet::new(
-            byte_to_ip(&resource.address)?,
-            resource.length as u8,
-        )?)
+        let length = u8::try_from(resource.length)
+            .map_err(|_| WorkloadError::PrefixLengthParse(resource.length))?;
+        Ok(IpNet::new(byte_to_ip(&resource.address)?, length)?)
     }
 }
 
@@ -456,6 +446,7 @@ impl From<&XdsServiceAccountMatch> for ServiceAccountMatch {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
     use test_case::test_case;
 
     use super::*;
@@ -813,5 +804,63 @@ mod tests {
     #[test_case(StringMatch::Presence(), "", false; "presence mismatch")]
     fn string_match(matcher: StringMatch, matchee: &str, expect: bool) {
         assert_eq!(matcher.matches(matchee), expect)
+    }
+
+    #[test_case(Match {
+        namespaces: vec![XdsStringMatch::default()],
+        ..Default::default()
+    }; "string match with no match type")]
+    #[test_case(Match {
+        not_principals: vec![XdsStringMatch::default()],
+        ..Default::default()
+    }; "excluded string match with no match type")]
+    #[test_case(Match {
+        source_ips: vec![XdsAddress {
+            address: Bytes::copy_from_slice(&[10, 0, 0, 0]),
+            length: 256,
+        }],
+        ..Default::default()
+    }; "prefix length past u8")]
+    #[test_case(Match {
+        not_destination_ips: vec![XdsAddress {
+            address: Bytes::copy_from_slice(&[10, 0]),
+            length: 8,
+        }],
+        ..Default::default()
+    }; "address that is not an ip")]
+    #[test_case(Match {
+        destination_ports: vec![u32::from(u16::MAX) + 81],
+        ..Default::default()
+    }; "port past u16")]
+    #[test_case(Match {
+        not_destination_ports: vec![u32::from(u16::MAX) + 81],
+        ..Default::default()
+    }; "excluded port past u16")]
+    fn unrepresentable_match_is_rejected(m: Match) {
+        assert!(RbacMatch::try_from(&m).is_err());
+    }
+
+    #[test]
+    fn representable_match_is_converted() {
+        let m = Match {
+            namespaces: vec![XdsStringMatch {
+                match_type: Some(MatchType::Exact("namespace".into())),
+            }],
+            source_ips: vec![XdsAddress {
+                address: Bytes::copy_from_slice(&[10, 0, 0, 0]),
+                length: 8,
+            }],
+            destination_ports: vec![8080],
+            ..Default::default()
+        };
+        assert_eq!(
+            RbacMatch::try_from(&m).unwrap(),
+            RbacMatch {
+                namespaces: vec![StringMatch::Exact("namespace".into())],
+                source_ips: vec![IpNet::new("10.0.0.0".parse().unwrap(), 8).unwrap()],
+                destination_ports: vec![8080],
+                ..Default::default()
+            }
+        );
     }
 }
