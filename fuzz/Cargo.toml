@@ -20,10 +20,6 @@ path = ".."
 default-features = false
 features = ["tls-aws-lc"]
 
-# Prevent this from interfering with workspaces
-[workspace]
-members = ["."]
-
 [profile.release]
 debug = 1
 
