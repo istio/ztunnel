@@ -38,6 +38,7 @@ use flurry;
 
 use crate::proxy::h2::H2Stream;
 use crate::proxy::h2::client::{H2ConnectClient, WorkloadKey};
+use crate::proxy::metrics::TlsGroup;
 use pingora_pool;
 
 // A relatively nonstandard HTTP/2 connection pool designed to allow multiplexing proxied workload connections
@@ -83,6 +84,7 @@ impl ConnSpawner {
         &self,
         key: WorkloadKey,
         deadline: Option<Instant>,
+        tls_group: &mut TlsGroup,
     ) -> Result<H2ConnectClient, Error> {
         debug!("spawning new pool conn for {}", key);
 
@@ -109,6 +111,8 @@ impl ConnSpawner {
         )
         .await?;
         trace!("connector connected, handshaking");
+        // hand the group back before HTTP/2 setup, so a failure there still reports it
+        *tls_group = TlsGroup::from_conn(tls_stream.get_ref().1);
         // Enforce CRL revocation on this tunnel for its whole lifetime
         let revocation = self.crl_manager.as_ref().map(|crl_manager| {
             let (_, ssl) = tls_stream.get_ref();
@@ -124,7 +128,7 @@ impl ConnSpawner {
                 crate::proxy::metrics::Reporter::source,
             ))
         });
-        let sender = super::with_deadline(
+        let mut sender = super::with_deadline(
             deadline,
             super::HBONEHandshakeStage::Http2,
             h2::client::spawn_connection(
@@ -137,6 +141,7 @@ impl ConnSpawner {
             ),
         )
         .await?;
+        sender.tls_group = *tls_group;
         Ok(sender)
     }
 }
@@ -228,6 +233,7 @@ impl PoolState {
         workload_key: &WorkloadKey,
         pool_key: &pingora_pool::ConnectionMeta,
         deadline: Option<Instant>,
+        tls_group: &mut TlsGroup,
     ) -> Result<H2ConnectClient, Error> {
         let exist_conn_lock = {
             let guard = self.established_conn_writelock.guard();
@@ -272,7 +278,7 @@ impl PoolState {
                     debug!("new connection needed for {}", workload_key);
                     break self
                         .spawner
-                        .new_pool_conn(workload_key.clone(), deadline)
+                        .new_pool_conn(workload_key.clone(), deadline, tls_group)
                         .await?;
                 }
             };
@@ -334,18 +340,23 @@ impl WorkloadHBONEPool {
         }
     }
 
+    /// Returns the upgraded stream and the peer's baggage. Sets `tls_group` to the TLS key-exchange
+    /// group of the pooled HBONE connection as soon as its TLS handshake completes (or it is reused),
+    /// so a later HTTP/2 setup failure or rejected CONNECT still reports it.
     pub async fn send_request_pooled(
         &self,
         workload_key: &WorkloadKey,
         request: http::Request<()>,
         deadline: Option<Instant>,
+        tls_group: &mut TlsGroup,
     ) -> Result<(H2Stream, Option<Baggage>), Error> {
         let mut connection = super::with_deadline(
             deadline,
             super::HBONEHandshakeStage::PoolWait,
-            self.connect(workload_key, deadline),
+            self.connect(workload_key, deadline, tls_group),
         )
         .await?;
+        *tls_group = connection.tls_group;
 
         super::with_deadline(
             deadline,
@@ -365,6 +376,7 @@ impl WorkloadHBONEPool {
         &self,
         workload_key: &WorkloadKey,
         deadline: Option<Instant>,
+        tls_group: &mut TlsGroup,
     ) -> Result<H2ConnectClient, Error> {
         trace!("pool connect START");
         // TODO BML this may not be collision resistant, or a fast hash. It should be resistant enough for workloads tho.
@@ -379,7 +391,7 @@ impl WorkloadHBONEPool {
                 .fetch_add(1, Ordering::SeqCst),
         );
         self.state
-            .checkout_conn_under_writelock(workload_key, &pool_key, deadline)
+            .checkout_conn_under_writelock(workload_key, &pool_key, deadline, tls_group)
             .await
     }
 }
@@ -490,7 +502,7 @@ mod test {
         };
 
         let (c, _baggage) = pool
-            .send_request_pooled(&key.clone(), req(), None)
+            .send_request_pooled(&key.clone(), req(), None, &mut TlsGroup::default())
             .await
             .unwrap();
         let mut c = TokioH2Stream::new(c);
@@ -689,7 +701,7 @@ mod test {
             let start = Instant::now();
 
             let c1 = pool
-                .send_request_pooled(&key.clone(), req(), None)
+                .send_request_pooled(&key.clone(), req(), None, &mut TlsGroup::default())
                 .instrument(tracing::debug_span!("client", request = req_num))
                 .await
                 .expect("connect should succeed");
@@ -721,7 +733,7 @@ mod test {
         let start = Instant::now();
 
         let _c1 = pool
-            .send_request_pooled(&key.clone(), req(), None)
+            .send_request_pooled(&key.clone(), req(), None, &mut TlsGroup::default())
             .await
             .expect("connect should succeed");
         debug!(
@@ -748,7 +760,7 @@ mod test {
         let start = Instant::now();
 
         let c1 = pool
-            .send_request_pooled(&key.clone(), req(), None)
+            .send_request_pooled(&key.clone(), req(), None, &mut TlsGroup::default())
             .await
             .unwrap();
         debug!(
@@ -950,7 +962,12 @@ mod test {
         let deadline = start + Duration::from_millis(200);
         let res = tokio::time::timeout(
             Duration::from_secs(5),
-            pool.send_request_pooled(&key, connect_req(dst), Some(deadline)),
+            pool.send_request_pooled(
+                &key,
+                connect_req(dst),
+                Some(deadline),
+                &mut TlsGroup::default(),
+            ),
         )
         .await
         .expect("the deadline must end the request, not the test timeout");
@@ -977,7 +994,10 @@ mod test {
     async fn deadline_bounds_an_unanswered_connect() {
         let (pool, _srv) = setup_test(3).await;
         let addr = spawn_connect_server(None).await;
-        let conn = pool.connect(&key_to(addr, 2), None).await.unwrap();
+        let conn = pool
+            .connect(&key_to(addr, 2), None, &mut TlsGroup::default())
+            .await
+            .unwrap();
 
         let (err, took) = send_with_deadline(&pool, addr).await;
         assert!(
@@ -1047,7 +1067,10 @@ mod test {
     async fn failed_connect_releases_stream_count() {
         let (pool, _srv) = setup_test(3).await;
         let addr = spawn_connect_server(Some(hyper::StatusCode::FORBIDDEN)).await;
-        let conn = pool.connect(&key_to(addr, 2), None).await.unwrap();
+        let conn = pool
+            .connect(&key_to(addr, 2), None, &mut TlsGroup::default())
+            .await
+            .unwrap();
 
         let (err, _) = send_with_deadline(&pool, addr).await;
         assert!(
@@ -1082,7 +1105,7 @@ mod test {
                 let b = barrier.clone();
                 tokio::spawn(async move {
                     b.wait().await;
-                    p.connect(&key, None).await
+                    p.connect(&key, None, &mut TlsGroup::default()).await
                 })
             });
             let res =
@@ -1102,12 +1125,13 @@ mod test {
         let addr = listener.local_addr().unwrap();
         let key = key_to(addr, 2);
 
-        let mut first = Box::pin(pool.connect(&key, None));
+        let (mut first_group, mut second_group) = (TlsGroup::default(), TlsGroup::default());
+        let mut first = Box::pin(pool.connect(&key, None, &mut first_group));
         let stalled_socket = tokio::select! {
             _ = &mut first => panic!("connect unexpectedly completed"),
             accepted = listener.accept() => accepted.unwrap().0,
         };
-        let mut second = Box::pin(pool.connect(&key, None));
+        let mut second = Box::pin(pool.connect(&key, None, &mut second_group));
         assert!(futures::poll!(&mut second).is_pending());
 
         // Cancellation must release the key and wake the queued connect without
@@ -1136,7 +1160,7 @@ mod test {
         let key = key_to(addr, 2);
         tokio::spawn(async move {
             let _ = holder
-                .send_request_pooled(&key, connect_req(addr), None)
+                .send_request_pooled(&key, connect_req(addr), None, &mut TlsGroup::default())
                 .await;
         });
         tokio::time::sleep(Duration::from_millis(50)).await;

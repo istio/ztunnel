@@ -33,7 +33,7 @@ use crate::identity::Identity;
 use crate::config::Config;
 use crate::drain::DrainWatcher;
 use crate::proxy::h2::server::{H2Request, RequestParts};
-use crate::proxy::metrics::{ConnectionOpen, Reporter};
+use crate::proxy::metrics::{ConnectionOpen, Reporter, TlsGroup};
 use crate::proxy::{
     BAGGAGE_HEADER, ProxyInputs, TRACEPARENT_HEADER, TraceParent, X_FORWARDED_NETWORK_HEADER,
     metrics,
@@ -148,7 +148,9 @@ impl Inbound {
                         dst_network: pi.cfg.network.clone(), // inbound request must be on our network
                         dst,
                     };
-                    debug!(%conn, "accepted connection");
+                    // every CONNECT stream on this HBONE connection shares its TLS group
+                    let tls_group = TlsGroup::from_conn(ssl);
+                    debug!(%conn, %tls_group, "accepted connection");
                     let cfg = pi.cfg.clone();
                     // Enforce CRL revocation on this existing connection when a CRL is configured
                     let revocation = Box::pin(Self::build_revocation(&pi, ssl, src_identity)).await;
@@ -158,6 +160,7 @@ impl Inbound {
                         let req_handler = Self::serve_connect(
                             pi.clone(),
                             conn.clone(),
+                            tls_group,
                             self.enable_orig_src,
                             req,
                         )
@@ -237,6 +240,7 @@ impl Inbound {
     async fn serve_connect(
         pi: Arc<ProxyInputs>,
         conn: Connection,
+        tls_group: TlsGroup,
         enable_original_source: bool,
         req: H2Request,
     ) {
@@ -249,7 +253,7 @@ impl Inbound {
         // phases.
 
         // Initial phase, build up context about the request.
-        let ri = match Self::build_inbound_request(&pi, conn, req.get_request()).await {
+        let ri = match Self::build_inbound_request(&pi, conn, tls_group, req.get_request()).await {
             Ok(i) => i,
             Err(InboundError(e, code)) => {
                 // At this point in processing, we never built up full context to log a complete access log.
@@ -384,6 +388,7 @@ impl Inbound {
     async fn build_inbound_request<T: RequestParts>(
         pi: &Arc<ProxyInputs>,
         conn: Connection,
+        tls_group: TlsGroup,
         req: &T,
     ) -> Result<InboundRequest, InboundError> {
         if req.method() != Method::CONNECT {
@@ -509,7 +514,8 @@ impl Inbound {
                 destination_service: ds,
             },
             pi.metrics.clone(),
-        );
+        )
+        .with_tls_group(tls_group);
 
         let result_tracker = Box::new(connection_result_builder.build());
         Ok(InboundRequest {
@@ -805,7 +811,7 @@ fn build_response(
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 mod tests {
-    use super::{Inbound, ProxyInputs};
+    use super::{Inbound, ProxyInputs, TlsGroup};
     use crate::{
         config,
         identity::manager::mock::new_secret_manager,
@@ -1007,7 +1013,8 @@ mod tests {
             false,
             None,
         ));
-        let inbound_request = Inbound::build_inbound_request(&pi, conn, &request_parts).await;
+        let inbound_request =
+            Inbound::build_inbound_request(&pi, conn, TlsGroup::default(), &request_parts).await;
         match want {
             Some((ip, port, protocol_addr)) => {
                 let ir = inbound_request.unwrap();

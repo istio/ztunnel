@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,6 +26,7 @@ use prometheus_client::metrics::counter::{Atomic, Counter};
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
+use rustls::NamedGroup;
 
 use tracing::event;
 use tracing_core::field::Value;
@@ -114,6 +116,60 @@ pub enum SecurityPolicy {
     #[default]
     unknown,
     mutual_tls,
+}
+
+/// The TLS key-exchange group negotiated on the HBONE mTLS connection a stream rides on.
+/// Stored as the IANA code point so it is cheap to copy and hash; `None` means unknown or not mTLS.
+#[derive(Default, Copy, Clone, Debug, Hash, PartialEq, Eq)]
+pub struct TlsGroup(Option<u16>);
+
+impl TlsGroup {
+    /// Reads the group negotiated on a completed TLS handshake.
+    pub fn from_conn(conn: &rustls::CommonState) -> Self {
+        TlsGroup(
+            conn.negotiated_key_exchange_group()
+                .map(|g| u16::from(g.name())),
+        )
+    }
+
+    /// True when no group was negotiated or recorded.
+    pub fn is_unknown(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// The label value, e.g. `X25519MLKEM768`; `unknown` when not known.
+    fn name(&self) -> Cow<'static, str> {
+        let Some(code) = self.0 else {
+            return Cow::Borrowed("unknown");
+        };
+        Cow::Borrowed(match NamedGroup::from(code) {
+            NamedGroup::X25519MLKEM768 => "X25519MLKEM768",
+            NamedGroup::secp256r1MLKEM768 => "SecP256r1MLKEM768",
+            NamedGroup::Unknown(SECP384R1_MLKEM1024) => "SecP384r1MLKEM1024",
+            NamedGroup::MLKEM768 => "MLKEM768",
+            NamedGroup::MLKEM1024 => "MLKEM1024",
+            NamedGroup::X25519 => "X25519",
+            NamedGroup::secp256r1 => "P-256",
+            NamedGroup::secp384r1 => "P-384",
+            NamedGroup::secp521r1 => "P-521",
+            other => return Cow::Owned(format!("{other:?}")),
+        })
+    }
+}
+
+/// IANA code point for SecP384r1MLKEM1024 (the pinned rustls has no `NamedGroup` variant for it).
+const SECP384R1_MLKEM1024: u16 = 0x11ed;
+
+impl std::fmt::Display for TlsGroup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name())
+    }
+}
+
+impl EncodeLabelValue for TlsGroup {
+    fn encode(&self, writer: &mut LabelValueEncoder) -> Result<(), std::fmt::Error> {
+        writer.write_str(&self.name())
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -288,6 +344,7 @@ pub struct CommonTrafficLabels {
     pub(crate) request_protocol: RequestProtocol,
     response_flags: ResponseFlags,
     connection_security_policy: SecurityPolicy,
+    connection_tls_group: TlsGroup,
 
     #[prometheus(flatten)]
     locality: OptionallyEncode<LocalityLabels>,
@@ -695,6 +752,12 @@ impl ConnectionResultBuilder {
         self
     }
 
+    /// Records the TLS key-exchange group of the HBONE connection this stream rides on.
+    pub fn with_tls_group(mut self, group: TlsGroup) -> Self {
+        self.tl.connection_tls_group = group;
+        self
+    }
+
     pub fn with_retries(mut self, retries: u32) -> Self {
         self.retries = retries;
         self
@@ -772,6 +835,7 @@ impl ConnectionResultBuilder {
             } else {
                 "inbound"
             },
+            tls_group = (!self.tl.connection_tls_group.is_unknown()).then(|| self.tl.connection_tls_group.to_string()),
 
             "connection opened"
         );
@@ -890,6 +954,7 @@ impl ConnectionResult {
             } else {
                 "inbound"
             },
+            tls_group = (!tl.connection_tls_group.is_unknown()).then(|| tl.connection_tls_group.to_string()),
 
             // Istio flips the metric for source: https://github.com/istio/istio/issues/32399
             // Unflip for logs
@@ -962,7 +1027,9 @@ fn to_value<T: AsRef<str>>(t: &T) -> impl Value + '_ {
 mod tests {
     use super::*;
     use crate::proxy::h2::Teardown;
+    use crate::test_helpers::app::ParsedMetrics;
     use prometheus_client::encoding::text::encode;
+    use std::collections::HashMap;
     use std::time::Duration;
 
     #[test]
@@ -979,6 +1046,10 @@ mod tests {
     }
 
     fn open(m: &Arc<Metrics>) -> ConnectionResult {
+        connection_builder(m, SecurityPolicy::unknown).build()
+    }
+
+    fn connection_builder(m: &Arc<Metrics>, policy: SecurityPolicy) -> ConnectionResultBuilder {
         ConnectionResultBuilder::new(
             "127.0.0.1:1".parse().unwrap(),
             "127.0.0.1:2".parse().unwrap(),
@@ -990,11 +1061,10 @@ mod tests {
                 derived_source: None,
                 destination: None,
                 destination_service: None,
-                connection_security_policy: SecurityPolicy::unknown,
+                connection_security_policy: policy,
             },
             m.clone(),
         )
-        .build()
     }
 
     #[test]
@@ -1084,6 +1154,44 @@ mod tests {
         m.evict_idle(Duration::ZERO).unwrap();
         let left = samples(&registry);
         assert!(left.is_empty(), "series survived eviction: {left:?}");
+    }
+
+    // the group reaches the label on both the success and the failure samples
+    #[test]
+    fn tls_group_label() {
+        let mut registry = Registry::default();
+        let m = Arc::new(Metrics::new(&mut registry));
+        let builder =
+            |group| connection_builder(&m, SecurityPolicy::mutual_tls).with_tls_group(group);
+        builder(TlsGroup(Some(0x11ec)))
+            .build()
+            .record::<proxy::Error>(Ok(()));
+        builder(TlsGroup(Some(0x001d)))
+            .build()
+            .record(Err(proxy::Error::HttpStatus(
+                http::StatusCode::UNAUTHORIZED,
+            )));
+        builder(TlsGroup::default())
+            .build()
+            .record(Err(proxy::Error::HandshakeTimeout(
+                proxy::HBONEHandshakeStage::Tls,
+            )));
+
+        let metrics = ParsedMetrics::from_registry(&registry);
+        for (name, group) in [
+            ("tcp_connections_opened_total", "X25519MLKEM768"),
+            ("tcp_connections_closed_total", "X25519MLKEM768"),
+            ("tcp_connections_failed_total", "X25519"),
+            ("tcp_connections_failed_total", "unknown"),
+        ] {
+            let labels = HashMap::from([("connection_tls_group".to_string(), group.to_string())]);
+            assert_eq!(
+                metrics.query_sum(name, &labels),
+                1,
+                "{name} {group}: {}",
+                metrics.dump()
+            );
+        }
     }
 
     #[test]
