@@ -24,7 +24,6 @@ use crate::EXTENDED_SPIFFE_IDS;
 use crate::identity::metrics::{CertExpiryLabels, Metrics as IdentityMetrics};
 
 use crate::config::ProxyMode;
-use crate::proxy::Metrics;
 use crate::tls::crl::{CrlManager, check_own_cert_revocation};
 use async_trait::async_trait;
 
@@ -445,7 +444,6 @@ struct Worker {
 // Groups dependencies needed for CRL self-check (own cert revocation detection).
 struct CrlSelfCheckDeps {
     crl_manager: Arc<CrlManager>,
-    metrics: Arc<Metrics>,
     // Fires after each CRL reload, obtained from CrlManager::subscribe_reloads().
     crl_reload_rx: watch::Receiver<u64>,
 }
@@ -734,9 +732,9 @@ impl Worker {
                     };
                     let still_managed =  self.update_certs(&key, state).await;
                     if still_managed {
-                        if let Some(deps) = self.crl_self_check.get() {
+                        if self.crl_self_check.get().is_some() {
                             let key = key.clone();
-                            self.update_revoked_keys(&deps.metrics, |set| {
+                            self.update_revoked_keys(|set| {
                                 if revoked {
                                     set.insert(key);
                                 } else {
@@ -849,12 +847,13 @@ impl Worker {
     /// Mutate the revoked-key set and sync the revocation metrics.
     ///
     /// `f` receives the HashSet<CacheKey> and may insert/remove keys
-    async fn update_revoked_keys(&self, metrics: &Metrics, f: impl FnOnce(&mut HashSet<CacheKey>)) {
+    async fn update_revoked_keys(&self, f: impl FnOnce(&mut HashSet<CacheKey>)) {
         let mut revoked = self.revoked_keys.lock().await;
         let prev_count = revoked.len();
         f(&mut revoked);
         let new_count = revoked.len();
-        metrics.update_own_cert_revocation_state(prev_count, new_count);
+        self.metrics
+            .update_managed_certificate_revocation_state(prev_count, new_count);
     }
 
     fn now_unix(&self) -> UnixTime {
@@ -888,7 +887,7 @@ impl Worker {
             }
         }
 
-        self.update_revoked_keys(&deps.metrics, |set| {
+        self.update_revoked_keys(|set| {
             *set = new_revoked;
         })
         .await;
@@ -1168,9 +1167,9 @@ impl SecretManager {
     async fn forget_key(&self, key: CacheKey) {
         if self.worker.certs.lock().await.remove(&key).is_some() {
             // A forgotten key can no longer be revoked
-            if let Some(deps) = self.worker.crl_self_check.get() {
+            if self.worker.crl_self_check.get().is_some() {
                 self.worker
-                    .update_revoked_keys(&deps.metrics, |set| {
+                    .update_revoked_keys(|set| {
                         set.remove(&key);
                     })
                     .await;
@@ -1192,11 +1191,10 @@ impl SecretManager {
 
     /// Enable CRL self-check for all future certificate fetches and CRL reloads.
     /// Called once during startup after CrlManager is created.
-    pub fn enable_crl_self_check(&self, crl_manager: Arc<CrlManager>, metrics: Arc<Metrics>) {
+    pub fn enable_crl_self_check(&self, crl_manager: Arc<CrlManager>) {
         let crl_reload_rx = crl_manager.subscribe_reloads();
         let _ = self.worker.crl_self_check.set(CrlSelfCheckDeps {
             crl_manager,
-            metrics,
             crl_reload_rx,
         });
     }
@@ -1416,7 +1414,7 @@ mod tests {
 
     // Keeps the CRL temp file alive and exposes the manager to trigger further reloads
     struct CrlSelfCheckEnv {
-        metrics: Arc<Metrics>,
+        metrics: Arc<IdentityMetrics>,
         crl_manager: Arc<CrlManager>,
         crl_file: NamedTempFile,
     }
@@ -1457,16 +1455,16 @@ mod tests {
             .unwrap()
     }
 
-    async fn wait_for_gauge(metrics: &Arc<Metrics>, expected: i64) {
+    async fn wait_for_gauge(metrics: &Arc<IdentityMetrics>, expected: i64) {
         for _ in 0..100 {
-            if metrics.own_cert_revoked.get() == expected {
+            if metrics.managed_certificates_revoked.get() == expected {
                 return;
             }
             tokio::time::sleep(MILLISEC).await;
         }
 
         assert_eq!(
-            metrics.own_cert_revoked.get(),
+            metrics.managed_certificates_revoked.get(),
             expected,
             "gauge did not converge to {expected} in time"
         );
@@ -1477,15 +1475,16 @@ mod tests {
         let serial = cert.cert.serial_bytes().to_vec();
 
         let crl_file = crl_file_with(&tls::mock::crl_pem_revoking_cert(&serial));
-        let metrics = test_proxy_metrics();
+        let crl_metrics = test_proxy_metrics();
         let crl_manager =
-            Arc::new(CrlManager::new(crl_file.path().to_path_buf(), metrics.clone()).unwrap());
+            Arc::new(CrlManager::new(crl_file.path().to_path_buf(), crl_metrics).unwrap());
 
-        sm.enable_crl_self_check(crl_manager.clone(), metrics.clone());
+        sm.enable_crl_self_check(crl_manager.clone());
         // let the worker consume the Notify
         tokio::time::sleep(NANOSEC).await;
         // Trigger reload
         crl_manager.load_crl().unwrap();
+        let metrics = sm.worker.metrics.clone();
         (
             CrlSelfCheckEnv {
                 metrics,
@@ -2794,7 +2793,7 @@ mod tests {
         let (env, _serial) = setup_revoked_cert(&test.secret_manager, &identity("a")).await;
 
         wait_for_gauge(&env.metrics, 1).await;
-        assert_eq!(env.metrics.own_cert_revoked_episodes.get(), 1);
+        assert_eq!(env.metrics.managed_certificate_revocation_episodes.get(), 1);
 
         test.tear_down().await;
     }
@@ -2818,17 +2817,18 @@ mod tests {
         let serial_b = cert_b.cert.serial_bytes();
 
         let crl_file = crl_file_with(&crl_pem_revoking_many(&[&serial_a, &serial_b]));
-        let metrics = test_proxy_metrics();
+        let crl_metrics = test_proxy_metrics();
         let crl_manager =
-            Arc::new(CrlManager::new(crl_file.path().to_path_buf(), metrics.clone()).unwrap());
+            Arc::new(CrlManager::new(crl_file.path().to_path_buf(), crl_metrics).unwrap());
 
         test.secret_manager
-            .enable_crl_self_check(crl_manager.clone(), metrics.clone());
+            .enable_crl_self_check(crl_manager.clone());
         tokio::time::sleep(NANOSEC).await;
         crl_manager.load_crl().unwrap();
 
+        let metrics = test.secret_manager.worker.metrics.clone();
         wait_for_gauge(&metrics, 2).await;
-        assert_eq!(metrics.own_cert_revoked_episodes.get(), 1);
+        assert_eq!(metrics.managed_certificate_revocation_episodes.get(), 1);
 
         test.tear_down().await;
     }
@@ -2840,12 +2840,12 @@ mod tests {
         let (env, _serial) = setup_revoked_cert(&test.secret_manager, &id).await;
 
         wait_for_gauge(&env.metrics, 1).await;
-        assert_eq!(env.metrics.own_cert_revoked_episodes.get(), 1);
+        assert_eq!(env.metrics.managed_certificate_revocation_episodes.get(), 1);
 
         test.secret_manager.forget_certificate(&id).await;
 
-        assert_eq!(env.metrics.own_cert_revoked.get(), 0);
-        assert_eq!(env.metrics.own_cert_revoked_episodes.get(), 1);
+        assert_eq!(env.metrics.managed_certificates_revoked.get(), 0);
+        assert_eq!(env.metrics.managed_certificate_revocation_episodes.get(), 1);
 
         test.tear_down().await;
     }
@@ -2866,7 +2866,7 @@ mod tests {
         // The extra MILLISEC gives margin so we wake strictly past the deadline.
         tokio::time::sleep_until(start + SEC + CERT_HALFLIFE + SEC + MILLISEC).await;
         wait_for_gauge(&env.metrics, 0).await;
-        assert_eq!(env.metrics.own_cert_revoked_episodes.get(), 1);
+        assert_eq!(env.metrics.managed_certificate_revocation_episodes.get(), 1);
 
         let fetches = test.caclient.fetches().await;
         let refreshes = fetches.iter().filter(|k| *k.identity() == id).count();
@@ -2893,7 +2893,7 @@ mod tests {
         // The extra MILLISEC gives margin so we wake strictly past the deadline.
         tokio::time::sleep_until(start + SEC + CERT_HALFLIFE + SEC + MILLISEC).await;
         wait_for_gauge(&env.metrics, 0).await;
-        assert_eq!(env.metrics.own_cert_revoked_episodes.get(), 1);
+        assert_eq!(env.metrics.managed_certificate_revocation_episodes.get(), 1);
 
         // Revoke the renewed cert's serial => new episode starts
         let renewed = test.secret_manager.fetch_certificate(&id).await.unwrap();
@@ -2906,7 +2906,7 @@ mod tests {
         env.crl_manager.load_crl().unwrap();
 
         wait_for_gauge(&env.metrics, 1).await;
-        assert_eq!(env.metrics.own_cert_revoked_episodes.get(), 2);
+        assert_eq!(env.metrics.managed_certificate_revocation_episodes.get(), 2);
 
         test.tear_down().await;
     }
@@ -2931,7 +2931,7 @@ mod tests {
         env.crl_manager.load_crl().unwrap();
 
         wait_for_gauge(&env.metrics, 0).await;
-        assert_eq!(env.metrics.own_cert_revoked_episodes.get(), 1);
+        assert_eq!(env.metrics.managed_certificate_revocation_episodes.get(), 1);
 
         test.tear_down().await;
     }
@@ -2948,18 +2948,19 @@ mod tests {
 
         // CRL revoking a serial that cannot match
         let crl_file = crl_file_with(&tls::mock::crl_pem_revoking_cert(REVOKED_SERIAL));
-        let metrics = test_proxy_metrics();
+        let crl_metrics = test_proxy_metrics();
         let crl_manager =
-            Arc::new(CrlManager::new(crl_file.path().to_path_buf(), metrics.clone()).unwrap());
+            Arc::new(CrlManager::new(crl_file.path().to_path_buf(), crl_metrics).unwrap());
 
         test.secret_manager
-            .enable_crl_self_check(crl_manager.clone(), metrics.clone());
+            .enable_crl_self_check(crl_manager.clone());
         // let the worker time to handle the notify
         tokio::time::sleep(NANOSEC).await;
         crl_manager.load_crl().unwrap();
 
+        let metrics = test.secret_manager.worker.metrics.clone();
         wait_for_gauge(&metrics, 0).await;
-        assert_eq!(metrics.own_cert_revoked_episodes.get(), 0);
+        assert_eq!(metrics.managed_certificate_revocation_episodes.get(), 0);
 
         test.tear_down().await;
     }
