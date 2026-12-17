@@ -631,7 +631,8 @@ impl Worker {
                         },
                         res => res,
                     };
-                    let mut revoked = false;
+                    // None => no news about this key, leave revoked as is.
+                    let mut revoked = None;
                     let (state, refresh_at) = match res {
                         Err(err) => {
                             // Check if we should retain the existing valid certificate
@@ -690,6 +691,9 @@ impl Worker {
                                 // we don't have a valid existing certificate
                                 None => {
                                     tracing::warn!(id = %key, "certificate fetch failed ({err}) and no valid existing certificate; will retry in {retry_delay:?} (backoff capped at {CERT_REFRESH_FAILURE_RETRY_DELAY_MAX_INTERVAL:?})");
+                                    if self.crl_self_check.get().is_some() {
+                                        revoked = Some(false);
+                                    }
                                     (CertState::Unavailable(err), refresh_at)
                                 }
                             }
@@ -701,7 +705,7 @@ impl Worker {
                             let certs: tls::WorkloadCertificate = certs; // Type annotation.
 
                             // Check if new certs are in the CRLs
-                            revoked = self.crl_self_check.get().is_some_and(|deps| {
+                            revoked = self.crl_self_check.get().map(|deps| {
                                 check_own_cert_revocation(&certs, &deps.crl_manager, self.now_unix())
                             });
 
@@ -732,7 +736,7 @@ impl Worker {
                     };
                     let still_managed =  self.update_certs(&key, state).await;
                     if still_managed {
-                        if self.crl_self_check.get().is_some() {
+                        if let Some(revoked) = revoked {
                             let key = key.clone();
                             self.update_revoked_keys(|set| {
                                 if revoked {
@@ -2874,6 +2878,30 @@ mod tests {
         assert!(refreshes >= 2, "expected at least one renewal fetch");
         let renewed = test.secret_manager.fetch_certificate(&id).await.unwrap();
         assert_ne!(renewed.cert.serial_bytes(), old_serial.as_slice());
+
+        test.tear_down().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_crl_self_check_failed_refresh_keeps_gauge() {
+        let mut test = setup(2);
+        let start = Instant::now();
+        let id = identity("a");
+
+        let (env, _serial) = setup_revoked_cert(&test.secret_manager, &id).await;
+        wait_for_gauge(&env.metrics, 1).await;
+        assert_eq!(env.metrics.managed_certificate_revocation_episodes.get(), 1);
+
+        // Every cert fetch fails
+        test.caclient.set_error(true).await;
+
+        // Advance to renewal deadline. Fetch fails and worker retains certificate
+        // which is already revoked.
+        tokio::time::sleep_until(start + SEC + CERT_HALFLIFE + SEC + MILLISEC).await;
+
+        // retained cert is revoked => gauge must NOT drop
+        assert_eq!(env.metrics.managed_certificates_revoked.get(), 1);
+        assert_eq!(env.metrics.managed_certificate_revocation_episodes.get(), 1);
 
         test.tear_down().await;
     }
