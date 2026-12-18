@@ -93,7 +93,7 @@ impl Authorization {
         let ns = conn
             .src_identity
             .as_ref()
-            .map(|i| i.namespace().clone())
+            .and_then(|i| i.namespace().cloned())
             .unwrap_or_default();
         if self.rules.is_empty() {
             trace!(matches = false, "empty rules");
@@ -297,7 +297,8 @@ impl ServiceAccountMatch {
     pub fn matches(&self, check: &Option<&Identity>) -> bool {
         match check {
             Some(id) => {
-                id.namespace() == &self.namespace && id.service_account() == &self.service_account
+                id.namespace() == Some(&self.namespace)
+                    && id.service_account() == Some(&self.service_account)
             }
             // No identity at all, this does not match
             None => false,
@@ -530,6 +531,67 @@ mod tests {
         Connection {
             src_identity: Some("spiffe://td/t/1/ns/namespace/sa/account".parse().unwrap()),
             ..tls_conn()
+        }
+    }
+
+    /// An `Identity::Other` peer has no namespace or service account, so only `principals` match it.
+    #[test]
+    fn rbac_other_peer_principals_only() {
+        let conn = Connection {
+            src_identity: Some("spiffe://td/ns/prod/agent/a1".parse().unwrap()),
+            ..tls_conn()
+        };
+        assert!(matches!(conn.src_identity, Some(Identity::Other { .. })));
+        let rule = |m: RbacMatch| allow_policy("other", vec![vec![vec![m]]]);
+        let sa = ServiceAccountMatch {
+            namespace: "prod".into(),
+            service_account: "a1".into(),
+        };
+        for (m, want) in [
+            (
+                RbacMatch {
+                    principals: vec![StringMatch::Exact("td/ns/prod/agent/a1".into())],
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                RbacMatch {
+                    namespaces: vec![StringMatch::Exact("prod".into())],
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                RbacMatch {
+                    namespaces: vec![StringMatch::Presence()],
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                RbacMatch {
+                    not_namespaces: vec![StringMatch::Exact("prod".into())],
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                RbacMatch {
+                    service_accounts: vec![sa.clone()],
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                RbacMatch {
+                    not_service_accounts: vec![sa],
+                    ..Default::default()
+                },
+                true,
+            ),
+        ] {
+            assert_eq!(rule(m.clone()).matches(&conn), want, "{m:?}");
         }
     }
 
