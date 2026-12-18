@@ -357,6 +357,13 @@ impl crate::metrics::evict::Evictable for Metrics {
     fn evict_idle(&self, ttl: Duration) -> Option<usize> {
         Metrics::evict_idle(self, ttl)
     }
+
+    fn eviction_stats(&self) -> Vec<crate::metrics::evict::EvictionStats> {
+        self.evictor
+            .as_ref()
+            .map(|e| e.stats().into())
+            .unwrap_or_default()
+    }
 }
 
 impl Metrics {
@@ -455,14 +462,15 @@ impl Metrics {
     }
 
     /// Drops connection metric series that have had no open connections or activity for at least
-    /// `ttl`. Returns None if eviction is disabled.
+    /// `ttl`, and on-demand DNS series unused for that long. Returns the number of label sets
+    /// evicted, or None if eviction is disabled.
     pub fn evict_idle(&self, ttl: Duration) -> Option<usize> {
         let evictor = self.evictor.as_ref()?;
         let now = std::time::Instant::now();
-        evictor.sweep_on_demand_dns(now, ttl, |l| {
+        let on_demand_dns = evictor.sweep_on_demand_dns(now, ttl, |l| {
             self.on_demand_dns.remove(l);
         });
-        Some(evictor.sweep_idle(now, ttl, |l| self.remove_series(l)))
+        Some(on_demand_dns + evictor.sweep_idle(now, ttl, |l| self.remove_series(l)))
     }
 
     pub fn record_on_demand_dns(&self, labels: &OnDemandDnsLabels) {
@@ -961,6 +969,7 @@ fn to_value<T: AsRef<str>>(t: &T) -> impl Value + '_ {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::evict::Evictable;
     use crate::proxy::h2::Teardown;
     use prometheus_client::encoding::text::encode;
     use std::time::Duration;
@@ -1081,9 +1090,18 @@ mod tests {
             );
         }
 
-        m.evict_idle(Duration::ZERO).unwrap();
+        // Three connection label sets and one on-demand DNS label set.
+        assert_eq!(m.evict_idle(Duration::ZERO), Some(4));
         let left = samples(&registry);
         assert!(left.is_empty(), "series survived eviction: {left:?}");
+
+        // The retry, the failure and the success each had their own labels.
+        let stats = Evictable::eviction_stats(&*m);
+        let stats: Vec<_> = stats
+            .iter()
+            .map(|s| (s.group, s.evicted, s.tracked))
+            .collect();
+        assert_eq!(stats, [("tcp", 3, 0), ("on_demand_dns", 1, 0)]);
     }
 
     #[test]
@@ -1092,6 +1110,7 @@ mod tests {
         assert!(m.evictor().is_none());
         open(&m).record::<crate::proxy::Error>(Ok(()));
         assert_eq!(m.evict_idle(Duration::ZERO), None);
+        assert!(Evictable::eviction_stats(&*m).is_empty());
     }
 
     #[tokio::test]

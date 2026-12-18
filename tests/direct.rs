@@ -656,6 +656,189 @@ async fn test_tcp_connections_metrics() {
     .await;
 }
 
+// The eviction tests below use an interval under the 1s minimum: with_app does not validate the
+// config.
+const EVICTION_TEST_TTL: Duration = Duration::from_secs(1);
+
+const TCP_SERIES: [&str; 4] = [
+    "istio_tcp_connections_opened_total",
+    "istio_tcp_connections_closed_total",
+    "istio_tcp_sent_bytes_total",
+    "istio_tcp_received_bytes_total",
+];
+
+/// The TCP traffic metrics that `m` exports.
+fn tcp_series(m: &ParsedMetrics) -> Vec<&'static str> {
+    TCP_SERIES
+        .into_iter()
+        .filter(|n| m.query(n, &Default::default()).is_some())
+        .collect()
+}
+
+/// The label sets of `group` evicted so far, and the number tracked now.
+fn eviction(m: &ParsedMetrics, group: &str) -> (u64, Option<u64>) {
+    let labels = HashMap::from([("metric_group".to_string(), group.to_string())]);
+    let tracked = match m
+        .query("istio_metrics_tracked_label_sets", &labels)
+        .as_deref()
+    {
+        Some([s]) => match s.value {
+            prometheus_parse::Value::Gauge(v) => Some(v as u64),
+            _ => None,
+        },
+        _ => None,
+    };
+    (
+        m.query_sum("istio_metrics_evicted_label_sets_total", &labels),
+        tracked,
+    )
+}
+
+async fn connect_to_echo(app: &TestApp, echo_addr: SocketAddr) -> TcpStream {
+    let dst = helpers::with_ip(echo_addr, TEST_WORKLOAD_TCP.parse().unwrap());
+    let mut stream = app
+        .socks5_connect(
+            DestinationAddr::Ip(dst),
+            TEST_WORKLOAD_SOURCE.parse().unwrap(),
+        )
+        .await;
+    read_write_stream(&mut stream).await;
+    stream
+}
+
+/// Makes one connection and waits until its close is recorded. It polls at a short, fixed
+/// interval, not with assert_eventually's growing backoff: when scrapes evict, a scrape more than
+/// a TTL after the close would already remove the series.
+async fn connect_and_close(app: &TestApp, echo_addr: SocketAddr) {
+    drop(connect_to_echo(app, echo_addr).await);
+    let deadline = time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let m = app.metrics().await.unwrap();
+        if m.query_sum("istio_tcp_connections_closed_total", &Default::default()) == 1 {
+            return;
+        }
+        assert!(
+            time::Instant::now() < deadline,
+            "close not recorded: {}",
+            m.dump()
+        );
+        time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn run_echo() -> SocketAddr {
+    let echo = tcp::TestServer::new(tcp::Mode::ReadWrite, 0).await;
+    let echo_addr = echo.address();
+    tokio::spawn(echo.run());
+    echo_addr
+}
+
+// Without an eviction interval, idle series are evicted on scrape: the first scrape after the TTL
+// still exports them, and the next one does not.
+#[tokio::test]
+async fn test_metrics_eviction_on_scrape() {
+    let echo_addr = run_echo().await;
+    let cfg = config::Config {
+        metrics_eviction_ttl: EVICTION_TEST_TTL,
+        ..test_config()
+    };
+    testapp::with_app(cfg, async move |app| {
+        connect_and_close(&app, echo_addr).await;
+        time::sleep(EVICTION_TEST_TTL * 2).await;
+        let m = app.metrics().await.unwrap();
+        assert_eq!(tcp_series(&m), TCP_SERIES, "{}", m.dump());
+        let m = app.metrics().await.unwrap();
+        assert!(tcp_series(&m).is_empty(), "{}", m.dump());
+        assert_eq!(eviction(&m, "tcp"), (1, Some(0)), "{}", m.dump());
+    })
+    .await;
+}
+
+// With an eviction interval, a timer evicts idle series, whether or not anything scrapes.
+#[tokio::test]
+async fn test_metrics_eviction_interval() {
+    let echo_addr = run_echo().await;
+    let cfg = config::Config {
+        metrics_eviction_ttl: EVICTION_TEST_TTL,
+        metrics_eviction_interval: Duration::from_millis(100),
+        ..test_config()
+    };
+    testapp::with_app(cfg, async move |app| {
+        let stream = connect_to_echo(&app, echo_addr).await;
+        // An open connection is never evicted, however long it has been quiet.
+        time::sleep(EVICTION_TEST_TTL * 2).await;
+        let m = app.metrics().await.unwrap();
+        assert_eq!(
+            m.query_sum("istio_tcp_connections_opened_total", &Default::default()),
+            1,
+            "{}",
+            m.dump()
+        );
+
+        drop(stream);
+        assert_eventually(
+            Duration::from_secs(5),
+            || async {
+                let m = app.metrics().await.unwrap();
+                (tcp_series(&m), eviction(&m, "tcp"))
+            },
+            (vec![], (1, Some(0))),
+        )
+        .await;
+        let m = app.metrics().await.unwrap();
+        // The DNS proxy is on in test_config, so its metrics are a source too.
+        assert_eq!(eviction(&m, "dns"), (0, Some(0)), "{}", m.dump());
+
+        // DNS proxy series are evicted by the timer too, once idle for the TTL plus the 1s
+        // granularity of their last-use stamp.
+        _ = app.dns_request("www.google.com.", true, false).await;
+        assert_eventually(
+            Duration::from_secs(10),
+            || async {
+                let m = app.metrics().await.unwrap();
+                let (evicted, tracked) = eviction(&m, "dns");
+                (
+                    m.query("istio_dns_requests_total", &Default::default())
+                        .is_some(),
+                    evicted > 0,
+                    tracked,
+                )
+            },
+            (false, true, Some(0)),
+        )
+        .await;
+        let docs = app.metrics().await.unwrap().metric_info();
+        for name in [
+            "istio_metrics_evicted_label_sets",
+            "istio_metrics_tracked_label_sets",
+        ] {
+            assert!(docs[name].contains("unstable"), "{name}: {}", docs[name]);
+        }
+    })
+    .await;
+}
+
+// With an eviction interval, scrapes do not evict: here the timer never fires during the test.
+#[tokio::test]
+async fn test_metrics_eviction_interval_not_on_scrape() {
+    let echo_addr = run_echo().await;
+    let cfg = config::Config {
+        metrics_eviction_ttl: EVICTION_TEST_TTL,
+        metrics_eviction_interval: Duration::from_secs(3600),
+        ..test_config()
+    };
+    testapp::with_app(cfg, async move |app| {
+        connect_and_close(&app, echo_addr).await;
+        time::sleep(EVICTION_TEST_TTL * 2).await;
+        for _ in 0..2 {
+            let m = app.metrics().await.unwrap();
+            assert_eq!(tcp_series(&m), TCP_SERIES, "{}", m.dump());
+            assert_eq!(eviction(&m, "tcp"), (0, Some(1)), "{}", m.dump());
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn test_tcp_bytes_metrics() {
     let echo = tcp::TestServer::new(tcp::Mode::ReadWrite, 0).await;
