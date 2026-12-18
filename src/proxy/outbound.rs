@@ -281,6 +281,7 @@ impl OutboundConnection {
 
             // set once the HBONE TLS handshake is done, so failures after it still report it
             let mut tls_group = TlsGroup::default();
+            let mut outer_tls_group = TlsGroup::default();
             let connected = match req.protocol {
                 OutboundProtocol::DOUBLEHBONE => {
                     // We box this since its not a common path and it would make the future really big.
@@ -289,6 +290,7 @@ impl OutboundConnection {
                         &req,
                         connect_timeout,
                         &mut tls_group,
+                        &mut outer_tls_group,
                     ))
                     .await
                 }
@@ -301,7 +303,9 @@ impl OutboundConnection {
                     .await
                     .map(|upstream| (upstream, None)),
             };
-            *connection_result_builder = connection_result_builder.with_tls_group(tls_group);
+            *connection_result_builder = connection_result_builder
+                .with_tls_group(tls_group)
+                .with_outer_tls_group(outer_tls_group);
 
             match connected {
                 Ok((connected, derived_workload)) => {
@@ -381,6 +385,7 @@ impl OutboundConnection {
         req: &Request,
         connect_timeout: Option<Duration>,
         tls_group: &mut TlsGroup,
+        outer_tls_group: &mut TlsGroup,
     ) -> Result<(ConnectedUpstream, Option<DerivedWorkload>), Error> {
         let cert = self
             .pi
@@ -389,11 +394,9 @@ impl OutboundConnection {
             .await?;
         let deadline = connect_timeout.map(|timeout| tokio::time::Instant::now() + timeout);
         // Both HBONE legs share the attempt deadline.
-        // report the inner (end-to-end) hbone, not the outer hbone to the east-west gateway
-        let mut outer_tls_group = TlsGroup::default();
+        // tls_group is the inner (end-to-end) hbone, outer_tls_group is the hbone to the east-west gateway
         let (upgraded, _) =
-            Box::pin(self.send_hbone_request(remote_addr, req, deadline, &mut outer_tls_group))
-                .await?;
+            Box::pin(self.send_hbone_request(remote_addr, req, deadline, outer_tls_group)).await?;
         // The inner tunnel's streams also report the outer tunnel's teardown, which otherwise
         // only reaches them as an opaque error from the inner TLS stream.
         let teardown = TeardownCause::nested(upgraded.teardown_cause());

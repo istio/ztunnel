@@ -345,6 +345,8 @@ pub struct CommonTrafficLabels {
     response_flags: ResponseFlags,
     connection_security_policy: SecurityPolicy,
     connection_tls_group: TlsGroup,
+    // double hbone only
+    connection_outer_tls_group: TlsGroup,
 
     #[prometheus(flatten)]
     locality: OptionallyEncode<LocalityLabels>,
@@ -758,6 +760,12 @@ impl ConnectionResultBuilder {
         self
     }
 
+    /// Records the TLS key-exchange group of the outer double HBONE.
+    pub fn with_outer_tls_group(mut self, group: TlsGroup) -> Self {
+        self.tl.connection_outer_tls_group = group;
+        self
+    }
+
     pub fn with_retries(mut self, retries: u32) -> Self {
         self.retries = retries;
         self
@@ -836,6 +844,7 @@ impl ConnectionResultBuilder {
                 "inbound"
             },
             tls_group = (!self.tl.connection_tls_group.is_unknown()).then(|| self.tl.connection_tls_group.to_string()),
+            outer_tls_group = (!self.tl.connection_outer_tls_group.is_unknown()).then(|| self.tl.connection_outer_tls_group.to_string()),
 
             "connection opened"
         );
@@ -955,6 +964,7 @@ impl ConnectionResult {
                 "inbound"
             },
             tls_group = (!tl.connection_tls_group.is_unknown()).then(|| tl.connection_tls_group.to_string()),
+            outer_tls_group = (!tl.connection_outer_tls_group.is_unknown()).then(|| tl.connection_outer_tls_group.to_string()),
 
             // Istio flips the metric for source: https://github.com/istio/istio/issues/32399
             // Unflip for logs
@@ -1177,6 +1187,12 @@ mod tests {
                 proxy::HBONEHandshakeStage::Tls,
             )));
 
+        // outer is set independently of the inner
+        connection_builder(&m, SecurityPolicy::mutual_tls)
+            .with_outer_tls_group(TlsGroup(Some(0x001d)))
+            .build()
+            .record::<proxy::Error>(Ok(()));
+
         let metrics = ParsedMetrics::from_registry(&registry);
         for (name, group) in [
             ("tcp_connections_opened_total", "X25519MLKEM768"),
@@ -1192,6 +1208,16 @@ mod tests {
                 metrics.dump()
             );
         }
+        let outer = HashMap::from([(
+            "connection_outer_tls_group".to_string(),
+            "X25519".to_string(),
+        )]);
+        assert_eq!(
+            metrics.query_sum("tcp_connections_opened_total", &outer),
+            1,
+            "{}",
+            metrics.dump()
+        );
     }
 
     #[test]
