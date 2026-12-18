@@ -38,6 +38,8 @@ use flurry;
 
 use crate::proxy::h2::H2Stream;
 use crate::proxy::h2::client::{H2ConnectClient, WorkloadKey};
+use crate::proxy::metrics::DrainSignal;
+use crate::strng::Strng;
 use pingora_pool;
 
 // A relatively nonstandard HTTP/2 connection pool designed to allow multiplexing proxied workload connections
@@ -68,6 +70,20 @@ struct PoolState {
     spawner: ConnSpawner,
 }
 
+/// How long a GOAWAY on a pooled connection deprioritizes the peer. A drain and a ztunnel restart
+/// send the same GOAWAY, so this is short; a draining peer's CONNECT response extends the mark to
+/// `draining_endpoint_ttl`.
+const GOAWAY_MARK_TTL: Duration = Duration::from_secs(2);
+
+/// What a checkout does when the only pooled connections to a peer got a GOAWAY from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnGoaway {
+    /// Fail with the GOAWAY so the caller can pick another endpoint. The request was never sent.
+    Fail,
+    /// Open a new connection, as when steering is off. For callers with no retry left.
+    Reconnect,
+}
+
 struct ConnSpawner {
     cfg: Arc<config::Config>,
     socket_factory: Arc<dyn SocketFactory + Send + Sync>,
@@ -79,9 +95,21 @@ struct ConnSpawner {
 
 // Does nothing but spawn new conns when asked
 impl ConnSpawner {
+    fn mark_goaway(&self, dst_uid: Option<&Strng>) {
+        let Some(uid) = dst_uid.cloned() else {
+            return;
+        };
+        let ttl = self.cfg.draining_endpoint_ttl.min(GOAWAY_MARK_TTL);
+        self.local_workload
+            .state()
+            .draining()
+            .mark(uid, DrainSignal::goaway, ttl);
+    }
+
     async fn new_pool_conn(
         &self,
         key: WorkloadKey,
+        dst_uid: Option<&Strng>,
         deadline: Option<Instant>,
     ) -> Result<H2ConnectClient, Error> {
         debug!("spawning new pool conn for {}", key);
@@ -124,6 +152,16 @@ impl ConnSpawner {
                 crate::proxy::metrics::Reporter::source,
             ))
         });
+        let on_draining = dst_uid
+            .cloned()
+            .filter(|_| self.cfg.enable_hbone_goaway_steering)
+            .map(|uid| {
+                let draining = self.local_workload.state().draining();
+                let ttl = self.cfg.draining_endpoint_ttl;
+                h2::client::OnDraining::new(move || {
+                    draining.mark(uid.clone(), DrainSignal::response_header, ttl)
+                })
+            });
         let sender = super::with_deadline(
             deadline,
             super::HBONEHandshakeStage::Http2,
@@ -134,6 +172,7 @@ impl ConnSpawner {
                 key,
                 revocation,
                 Default::default(),
+                on_draining,
             ),
         )
         .await?;
@@ -226,6 +265,8 @@ impl PoolState {
     async fn checkout_conn_under_writelock(
         &self,
         workload_key: &WorkloadKey,
+        dst_uid: Option<&Strng>,
+        on_goaway: OnGoaway,
         pool_key: &pingora_pool::ConnectionMeta,
         deadline: Option<Instant>,
     ) -> Result<H2ConnectClient, Error> {
@@ -253,26 +294,46 @@ impl PoolState {
             "checkout - got writelock for conn with key {} and hash {:?}",
             workload_key, pool_key.key
         );
+        let mut goaway = None;
         let returned_connection = loop {
             match self.guarded_get(&pool_key.key, workload_key)? {
                 Some(mut existing) => {
-                    if !existing.ready_to_use() {
+                    if let Err(e) = existing.ready_to_use() {
                         // We checked this out, and will not check it back in
                         // Loop again to find another/make a new one
                         debug!(
                             "checked out broken connection for {}, dropping it",
                             workload_key
                         );
+                        if self.spawner.cfg.enable_hbone_goaway_steering
+                            && let Some(e) = e.filter(|e| e.is_go_away() && e.is_remote())
+                        {
+                            goaway = Some(e);
+                        }
                         continue;
                     }
                     debug!("re-using connection for {}", workload_key);
                     break existing;
                 }
                 None => {
+                    // The peer may be draining, so mark it either way. With `OnGoaway::Fail`, fail
+                    // with its GOAWAY instead of reconnecting: the request was never sent, so the
+                    // caller can pick another endpoint. The broken connections are dropped by now,
+                    // so asking again reconnects.
+                    if let Some(e) = goaway.take() {
+                        self.spawner.mark_goaway(dst_uid);
+                        if on_goaway == OnGoaway::Fail {
+                            debug!(
+                                "pooled connection for {} got a GOAWAY, not reconnecting",
+                                workload_key
+                            );
+                            return Err(Error::H2(e));
+                        }
+                    }
                     debug!("new connection needed for {}", workload_key);
                     break self
                         .spawner
-                        .new_pool_conn(workload_key.clone(), deadline)
+                        .new_pool_conn(workload_key.clone(), dst_uid, deadline)
                         .await?;
                 }
             };
@@ -334,16 +395,20 @@ impl WorkloadHBONEPool {
         }
     }
 
+    /// `dst_uid` is the workload `workload_key.dst` belonged to when the request was made. It only
+    /// labels draining marks, so it is kept out of the key and never splits pools.
     pub async fn send_request_pooled(
         &self,
         workload_key: &WorkloadKey,
+        dst_uid: Option<&Strng>,
+        on_goaway: OnGoaway,
         request: http::Request<()>,
         deadline: Option<Instant>,
     ) -> Result<(H2Stream, Option<Baggage>), Error> {
         let mut connection = super::with_deadline(
             deadline,
             super::HBONEHandshakeStage::PoolWait,
-            self.connect(workload_key, deadline),
+            self.connect(workload_key, dst_uid, on_goaway, deadline),
         )
         .await?;
 
@@ -364,6 +429,8 @@ impl WorkloadHBONEPool {
     async fn connect(
         &self,
         workload_key: &WorkloadKey,
+        dst_uid: Option<&Strng>,
+        on_goaway: OnGoaway,
         deadline: Option<Instant>,
     ) -> Result<H2ConnectClient, Error> {
         trace!("pool connect START");
@@ -379,7 +446,7 @@ impl WorkloadHBONEPool {
                 .fetch_add(1, Ordering::SeqCst),
         );
         self.state
-            .checkout_conn_under_writelock(workload_key, &pool_key, deadline)
+            .checkout_conn_under_writelock(workload_key, dst_uid, on_goaway, &pool_key, deadline)
             .await
     }
 }
@@ -401,7 +468,7 @@ mod test {
     use hyper::{Request, Response};
     use prometheus_client::registry::Registry;
     use std::sync::RwLock;
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicBool, AtomicU32};
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
     use tokio::io::AsyncWriteExt;
@@ -490,7 +557,7 @@ mod test {
         };
 
         let (c, _baggage) = pool
-            .send_request_pooled(&key.clone(), req(), None)
+            .send_request_pooled(&key.clone(), Some(&DST_UID), OnGoaway::Fail, req(), None)
             .await
             .unwrap();
         let mut c = TokioH2Stream::new(c);
@@ -570,9 +637,104 @@ mod test {
         srv.goaway_tx.send(()).unwrap();
         assert_opens_drops!(srv, 1, 1);
 
-        // Open a new connection. We should create a new one, since the last one is busted
+        assert!(!is_draining(&pool, "uid"));
+
+        let Err(err) = pool
+            .clone()
+            .send_request_pooled(
+                &key,
+                Some(&DST_UID),
+                OnGoaway::Fail,
+                connect_req(srv.addr),
+                None,
+            )
+            .await
+        else {
+            panic!("a pooled connection with a GOAWAY should not be replaced");
+        };
+        assert!(err.is_unprocessed_goaway(), "{err}");
+        assert_opens_drops!(srv, 1, 0);
+        assert!(is_draining(&pool, "uid"));
+        assert_eq!(mark_count(&pool, DrainSignal::goaway), 1);
+
+        // Asked again, the pool opens a new connection, since the broken one is gone.
         spawn_clients_concurrently(pool.clone(), key.clone(), srv.addr, 1).await;
         assert_opens_drops!(srv, 2, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn server_goaway_reconnects_for_a_caller_without_retries() {
+        let (pool, mut srv) = setup_test(2).await;
+        let key = key(&srv, 1);
+
+        spawn_clients_concurrently(pool.clone(), key.clone(), srv.addr, 1).await;
+        assert_opens_drops!(srv, 1, 0);
+        srv.goaway_tx.send(()).unwrap();
+        assert_opens_drops!(srv, 1, 1);
+
+        let (_stream, _baggage) = pool
+            .send_request_pooled(
+                &key,
+                Some(&DST_UID),
+                OnGoaway::Reconnect,
+                connect_req(srv.addr),
+                None,
+            )
+            .await
+            .expect("a caller with no retry left should get a new connection");
+        assert_opens_drops!(srv, 2, 0);
+        // The GOAWAY still marks the peer for the next connection's endpoint selection.
+        assert!(is_draining(&pool, "uid"));
+        assert_eq!(mark_count(&pool, DrainSignal::goaway), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn server_goaway_without_steering_reconnects() {
+        let (pool, mut srv) = setup_test_with(2, Duration::from_secs(100), false).await;
+        let key = key(&srv, 1);
+
+        spawn_clients_concurrently(pool.clone(), key.clone(), srv.addr, 1).await;
+        assert_opens_drops!(srv, 1, 0);
+        srv.goaway_tx.send(()).unwrap();
+        assert_opens_drops!(srv, 1, 1);
+
+        spawn_clients_concurrently(pool.clone(), key.clone(), srv.addr, 1).await;
+        assert_opens_drops!(srv, 2, 0);
+        assert!(!is_draining(&pool, "uid"));
+        assert_eq!(mark_count(&pool, DrainSignal::goaway), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn draining_header_marks_workload() {
+        let (pool, mut srv) = setup_test(2).await;
+        let key = key(&srv, 1);
+
+        spawn_clients_concurrently(pool.clone(), key.clone(), srv.addr, 1).await;
+        assert!(!is_draining(&pool, "uid"));
+
+        srv.draining.store(true, Ordering::SeqCst);
+        spawn_clients_concurrently(pool.clone(), key.clone(), srv.addr, 1).await;
+        assert!(is_draining(&pool, "uid"));
+        assert_eq!(mark_count(&pool, DrainSignal::response_header), 1);
+        assert_opens_drops!(srv, 1, 0);
+    }
+
+    fn mark_count(pool: &WorkloadHBONEPool, signal: DrainSignal) -> u64 {
+        pool.state
+            .spawner
+            .local_workload
+            .state()
+            .draining()
+            .mark_count(signal, crate::proxy::metrics::DrainMarkResult::added)
+    }
+
+    fn is_draining(pool: &WorkloadHBONEPool, uid: &str) -> bool {
+        pool.state
+            .spawner
+            .local_workload
+            .state()
+            .draining_endpoints()
+            .contains(&uid.into())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -689,7 +851,7 @@ mod test {
             let start = Instant::now();
 
             let c1 = pool
-                .send_request_pooled(&key.clone(), req(), None)
+                .send_request_pooled(&key.clone(), Some(&DST_UID), OnGoaway::Fail, req(), None)
                 .instrument(tracing::debug_span!("client", request = req_num))
                 .await
                 .expect("connect should succeed");
@@ -709,19 +871,16 @@ mod test {
     }
 
     async fn test_client(pool: WorkloadHBONEPool, key: WorkloadKey, remote_addr: SocketAddr) {
-        let req = || {
-            hyper::Request::builder()
-                .uri(format!("{remote_addr}"))
-                .method(hyper::Method::CONNECT)
-                .version(hyper::Version::HTTP_2)
-                .body(())
-                .unwrap()
-        };
-
         let start = Instant::now();
 
         let _c1 = pool
-            .send_request_pooled(&key.clone(), req(), None)
+            .send_request_pooled(
+                &key.clone(),
+                Some(&DST_UID),
+                OnGoaway::Fail,
+                connect_req(remote_addr),
+                None,
+            )
             .await
             .expect("connect should succeed");
         debug!(
@@ -748,7 +907,7 @@ mod test {
         let start = Instant::now();
 
         let c1 = pool
-            .send_request_pooled(&key.clone(), req(), None)
+            .send_request_pooled(&key.clone(), Some(&DST_UID), OnGoaway::Fail, req(), None)
             .await
             .unwrap();
         debug!(
@@ -767,6 +926,7 @@ mod test {
         conn_count: Arc<AtomicU32>,
         drop_tx: UnboundedSender<()>,
         goaway: oneshot::Receiver<()>,
+        draining: Arc<AtomicBool>,
     ) -> SocketAddr {
         use http_body_util::Empty;
         // We'll bind to 127.0.0.1:3000
@@ -774,6 +934,7 @@ mod test {
         let test_cfg = test_config();
         async fn hello_world(
             req: Request<Incoming>,
+            draining: bool,
         ) -> Result<Response<Empty<bytes::Bytes>>, Infallible> {
             debug!("hello world: received request");
             tokio::task::spawn(async move {
@@ -787,7 +948,14 @@ mod test {
                 }
                 debug!("hello world: completed request");
             });
-            Ok::<_, Infallible>(Response::new(http_body_util::Empty::<bytes::Bytes>::new()))
+            let mut resp = Response::new(http_body_util::Empty::<bytes::Bytes>::new());
+            if draining {
+                resp.headers_mut().insert(
+                    crate::proxy::DRAINING_HEADER,
+                    http::HeaderValue::from_static("true"),
+                );
+            }
+            Ok::<_, Infallible>(resp)
         }
 
         // We create a TcpListener and bind it to 127.0.0.1:3000
@@ -815,6 +983,7 @@ mod test {
                     conn_count.fetch_add(1, Ordering::SeqCst);
                     debug!("server stream started");
                     let drop_tx = drop_tx.clone();
+                    let draining = draining.clone();
 
                     let server = crate::hyper_util::http2_server()
                         .initial_stream_window_size(test_cfg.window_size)
@@ -823,7 +992,9 @@ mod test {
                         .max_header_list_size(65536)
                         .serve_connection(
                             hyper_util::rt::TokioIo::new(stream),
-                            service_fn(hello_world),
+                            service_fn(move |req| {
+                                hello_world(req, draining.load(Ordering::SeqCst))
+                            }),
                         );
 
                     // Spawn a tokio task to serve multiple connections concurrently
@@ -872,15 +1043,25 @@ mod test {
         max_conns: u16,
         idle: Duration,
     ) -> (WorkloadHBONEPool, TestServer) {
+        setup_test_with(max_conns, idle, true).await
+    }
+
+    async fn setup_test_with(
+        max_conns: u16,
+        idle: Duration,
+        enable_hbone_goaway_steering: bool,
+    ) -> (WorkloadHBONEPool, TestServer) {
         initialize_telemetry();
         let conn_counter: Arc<AtomicU32> = Arc::new(AtomicU32::new(0));
         let (drop_tx, drop_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let (goaway_tx, goaway_rx) = oneshot::channel::<()>();
-        let addr = spawn_server(conn_counter.clone(), drop_tx, goaway_rx).await;
+        let draining = Arc::new(AtomicBool::new(false));
+        let addr = spawn_server(conn_counter.clone(), drop_tx, goaway_rx, draining.clone()).await;
 
         let cfg = crate::config::Config {
             pool_max_streams_per_conn: max_conns,
             pool_unused_release_timeout: idle,
+            enable_hbone_goaway_steering,
             ..crate::config::parse_config().unwrap()
         };
         let sock_fact = Arc::new(crate::proxy::DefaultSocketFactory::default());
@@ -923,6 +1104,7 @@ mod test {
             conn_counter,
             drop_rx,
             goaway_tx,
+            draining,
             addr,
         };
         (pool, server)
@@ -932,6 +1114,8 @@ mod test {
         conn_counter: Arc<AtomicU32>,
         drop_rx: UnboundedReceiver<()>,
         goaway_tx: oneshot::Sender<()>,
+        /// Answer CONNECTs with the draining header.
+        draining: Arc<AtomicBool>,
         addr: SocketAddr,
     }
 
@@ -950,7 +1134,13 @@ mod test {
         let deadline = start + Duration::from_millis(200);
         let res = tokio::time::timeout(
             Duration::from_secs(5),
-            pool.send_request_pooled(&key, connect_req(dst), Some(deadline)),
+            pool.send_request_pooled(
+                &key,
+                Some(&DST_UID),
+                OnGoaway::Fail,
+                connect_req(dst),
+                Some(deadline),
+            ),
         )
         .await
         .expect("the deadline must end the request, not the test timeout");
@@ -977,7 +1167,10 @@ mod test {
     async fn deadline_bounds_an_unanswered_connect() {
         let (pool, _srv) = setup_test(3).await;
         let addr = spawn_connect_server(None).await;
-        let conn = pool.connect(&key_to(addr, 2), None).await.unwrap();
+        let conn = pool
+            .connect(&key_to(addr, 2), Some(&DST_UID), OnGoaway::Fail, None)
+            .await
+            .unwrap();
 
         let (err, took) = send_with_deadline(&pool, addr).await;
         assert!(
@@ -1034,6 +1227,8 @@ mod test {
         addr
     }
 
+    static DST_UID: Strng = crate::strng::literal!("uid");
+
     fn key_to(dst: SocketAddr, ip: u8) -> WorkloadKey {
         WorkloadKey {
             src_id: Identity::default(),
@@ -1047,7 +1242,10 @@ mod test {
     async fn failed_connect_releases_stream_count() {
         let (pool, _srv) = setup_test(3).await;
         let addr = spawn_connect_server(Some(hyper::StatusCode::FORBIDDEN)).await;
-        let conn = pool.connect(&key_to(addr, 2), None).await.unwrap();
+        let conn = pool
+            .connect(&key_to(addr, 2), Some(&DST_UID), OnGoaway::Fail, None)
+            .await
+            .unwrap();
 
         let (err, _) = send_with_deadline(&pool, addr).await;
         assert!(
@@ -1082,7 +1280,7 @@ mod test {
                 let b = barrier.clone();
                 tokio::spawn(async move {
                     b.wait().await;
-                    p.connect(&key, None).await
+                    p.connect(&key, Some(&DST_UID), OnGoaway::Fail, None).await
                 })
             });
             let res =
@@ -1102,12 +1300,12 @@ mod test {
         let addr = listener.local_addr().unwrap();
         let key = key_to(addr, 2);
 
-        let mut first = Box::pin(pool.connect(&key, None));
+        let mut first = Box::pin(pool.connect(&key, Some(&DST_UID), OnGoaway::Fail, None));
         let stalled_socket = tokio::select! {
             _ = &mut first => panic!("connect unexpectedly completed"),
             accepted = listener.accept() => accepted.unwrap().0,
         };
-        let mut second = Box::pin(pool.connect(&key, None));
+        let mut second = Box::pin(pool.connect(&key, Some(&DST_UID), OnGoaway::Fail, None));
         assert!(futures::poll!(&mut second).is_pending());
 
         // Cancellation must release the key and wake the queued connect without
@@ -1136,7 +1334,13 @@ mod test {
         let key = key_to(addr, 2);
         tokio::spawn(async move {
             let _ = holder
-                .send_request_pooled(&key, connect_req(addr), None)
+                .send_request_pooled(
+                    &key,
+                    Some(&DST_UID),
+                    OnGoaway::Fail,
+                    connect_req(addr),
+                    None,
+                )
                 .await;
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
