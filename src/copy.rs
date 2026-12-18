@@ -339,14 +339,17 @@ where
         return Err(aborted_result(res, translate_error));
     }
     done.store(true, Ordering::Relaxed);
-    let res = ignore_io_errors(res).map_err(translate_error);
-    trace!(?res, "{name}");
     // Shut down before yielding, otherwise the FIN may occur too late.
-    let shutdown = ignore_shutdown_errors(shutdown(writer).await)
-        .map_err(translate_error)
-        .map_err(|e| proxy::Error::ShutdownError(Box::new(e)));
+    let shutdown = ignore_shutdown_errors(shutdown(writer).await);
     // Let the other direction know, it may be waiting on its reader
     tokio::task::yield_now().await;
+    // Translate only after the awaits: a proxy::Error held across both would grow every
+    // connection's future.
+    let res = ignore_io_errors(res).map_err(translate_error);
+    trace!(?res, "{name}");
+    let shutdown = shutdown
+        .map_err(translate_error)
+        .map_err(|e| proxy::Error::ShutdownError(Box::new(e)));
     Ok(shutdown.and(res))
 }
 
