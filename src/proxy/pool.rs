@@ -16,6 +16,7 @@
 use super::{Error, SocketFactory};
 use super::{LocalWorkloadInformation, h2};
 use futures_util::TryFutureExt;
+use std::io;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -60,12 +61,40 @@ struct PoolState {
     // and has no actual hyper/http/connection logic.
     connected_pool: Arc<pingora_pool::ConnectionPool<H2ConnectClient>>,
     // this must be an atomic/concurrent-safe list-of-locks, so we can lock per-key, not globally, and avoid holding up all conn attempts
-    established_conn_writelock: flurry::HashMap<u64, Arc<Mutex<()>>>,
+    established_conn_writelock: flurry::HashMap<u64, Arc<Mutex<Option<ConnFailure>>>>,
     pool_unused_release_timeout: Duration,
     // This is merely a counter to track the overall number of conns this pool spawns
     // to ensure we get unique poolkeys-per-new-conn, it is not a limit
     pool_global_conn_count: AtomicI32,
     spawner: ConnSpawner,
+}
+
+// The last failed attempt to connect for a key. Callers that queued behind that attempt inherit it
+// instead of each dialing the same unreachable peer in turn.
+struct ConnFailure {
+    at: Instant,
+    err: SharedFailure,
+}
+
+// `Error` isn't `Clone`, so only I/O failures are kept, rebuilt per waiter. Timeouts aren't shared:
+// each caller's own deadline already covers the time it spent queued.
+enum SharedFailure {
+    Io(io::ErrorKind, String),
+}
+
+impl SharedFailure {
+    fn from_error(err: &Error) -> Option<Self> {
+        match err {
+            Error::Io(e) => Some(Self::Io(e.kind(), e.to_string())),
+            _ => None,
+        }
+    }
+
+    fn to_error(&self) -> Error {
+        match self {
+            Self::Io(kind, msg) => Error::Io(io::Error::new(*kind, msg.clone())),
+        }
+    }
 }
 
 struct ConnSpawner {
@@ -235,7 +264,7 @@ impl PoolState {
                 Some(lock) => lock.clone(),
                 None => match self.established_conn_writelock.try_insert(
                     pool_key.key,
-                    Arc::new(Mutex::new(())),
+                    Arc::new(Mutex::new(None)),
                     &guard,
                 ) {
                     Ok(lock) => lock.clone(),
@@ -247,7 +276,15 @@ impl PoolState {
             "checkout - found mutex for pool key {:?}, waiting for writelock",
             pool_key
         );
-        let _conn_lock = exist_conn_lock.as_ref().lock().await;
+        let queued_at = Instant::now();
+        let mut conn_state = exist_conn_lock.as_ref().lock().await;
+        if let Some(failure) = conn_state.as_ref().filter(|f| f.at > queued_at) {
+            debug!(
+                "checkout - inheriting failed connection for {}",
+                workload_key
+            );
+            return Err(failure.err.to_error());
+        }
 
         trace!(
             "checkout - got writelock for conn with key {} and hash {:?}",
@@ -270,10 +307,23 @@ impl PoolState {
                 }
                 None => {
                     debug!("new connection needed for {}", workload_key);
-                    break self
+                    match self
                         .spawner
                         .new_pool_conn(workload_key.clone(), deadline)
-                        .await?;
+                        .await
+                    {
+                        Ok(conn) => {
+                            *conn_state = None;
+                            break conn;
+                        }
+                        Err(e) => {
+                            *conn_state = SharedFailure::from_error(&e).map(|err| ConnFailure {
+                                at: Instant::now(),
+                                err,
+                            });
+                            return Err(e);
+                        }
+                    }
                 }
             };
         };
@@ -401,7 +451,7 @@ mod test {
     use hyper::{Request, Response};
     use prometheus_client::registry::Registry;
     use std::sync::RwLock;
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicU32, AtomicUsize};
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
     use tokio::io::AsyncWriteExt;
@@ -1124,6 +1174,97 @@ mod test {
         })
         .await
         .expect("waiter remained blocked after cancellation");
+    }
+
+    /// Counts connections, then drops each one after a delay so the TLS handshake fails with an I/O error.
+    async fn spawn_counting_resetting_server() -> (SocketAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    drop(stream);
+                });
+            }
+        });
+        (addr, accepted)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_callers_inherit_a_failed_connect() {
+        let (pool, _srv) = setup_test(3).await;
+        let (addr, accepted) = spawn_counting_resetting_server().await;
+        let key = key_to(addr, 2);
+
+        let holder = pool.clone();
+        let holder_key = key.clone();
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let _ = holder
+                .send_request_pooled(&holder_key, connect_req(addr), Some(deadline))
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let waiters = (0..3).map(|_| {
+            let pool = pool.clone();
+            let key = key.clone();
+            tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                pool.send_request_pooled(&key, connect_req(addr), Some(deadline))
+                    .await
+            })
+        });
+        for res in future::join_all(waiters).await {
+            let Err(err) = res.unwrap() else {
+                panic!("a reset peer must not yield a stream");
+            };
+            assert!(matches!(err, Error::Io(_)), "got {err:?}");
+        }
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Callers arriving after the failure dial again.
+        let _ = send_with_deadline(&pool, addr).await;
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_callers_do_not_inherit_a_timeout() {
+        let (pool, _srv) = setup_test(3).await;
+        let addr = spawn_stalled_tls_server().await;
+        let key = key_to(addr, 2);
+
+        let holder = pool.clone();
+        let holder_key = key.clone();
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+            let _ = holder
+                .send_request_pooled(&holder_key, connect_req(addr), Some(deadline))
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Queued behind the holder, this caller keeps the rest of its own deadline once the holder times out.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+        let start = tokio::time::Instant::now();
+        let err = pool
+            .send_request_pooled(&key, connect_req(addr), Some(deadline))
+            .await
+            .err()
+            .expect("a stalled peer must not yield a stream");
+        assert!(
+            matches!(err, Error::HandshakeTimeout(HBONEHandshakeStage::Tls)),
+            "got {err:?}"
+        );
+        assert!(
+            start.elapsed() >= Duration::from_millis(550),
+            "{:?}",
+            start.elapsed()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
