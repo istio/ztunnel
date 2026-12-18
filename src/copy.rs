@@ -343,8 +343,7 @@ where
     let shutdown = ignore_shutdown_errors(shutdown(writer).await);
     // Let the other direction know, it may be waiting on its reader
     tokio::task::yield_now().await;
-    // Translate only after the awaits: a proxy::Error held across both would grow every
-    // connection's future.
+    // Translate only after the awaits to reduce size of connection future
     let res = ignore_io_errors(res).map_err(translate_error);
     trace!(?res, "{name}");
     let shutdown = shutdown
