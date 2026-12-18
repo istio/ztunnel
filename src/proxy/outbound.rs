@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
-use tracing::{Instrument, debug, error, info, info_span, trace_span};
+use tracing::{Instrument, debug, error, info, info_span, trace_span, warn};
 
 use crate::identity::Identity;
 use crate::strng::Strng;
@@ -886,6 +886,20 @@ impl OutboundConnection {
             // Workload doesn't have a waypoint; send directly
         }
 
+        // A workload that requires mTLS can only be reached directly over HBONE: ztunnel cannot
+        // originate legacy istio mTLS, so refuse rather than silently sending plaintext.
+        if us.workload.require_mtls && us.workload.protocol != InboundProtocol::HBONE {
+            return Err(Error::MtlsRequired(Box::new((*us.workload).clone())));
+        }
+        if us.workload.protocol == InboundProtocol::LegacyIstioMtls {
+            // The workload accepts only legacy istio mTLS, which ztunnel cannot originate, but it
+            // does not require mTLS: fall back to plaintext, loudly.
+            warn!(
+                workload = %us.workload.name,
+                "sending plaintext to a workload that accepts only legacy istio mTLS"
+            );
+        }
+
         let selected_workload_ip = us
             .selected_workload_ip
             .ok_or_else(|| Error::NoValidDestination(Box::new((*us.workload).clone())))?;
@@ -893,7 +907,7 @@ impl OutboundConnection {
         // only change the port if we're sending HBONE
         let actual_destination = match us.workload.protocol {
             InboundProtocol::HBONE => SocketAddr::from((selected_workload_ip, self.hbone_port)),
-            InboundProtocol::TCP => us
+            InboundProtocol::TCP | InboundProtocol::LegacyIstioMtls => us
                 .workload_socket_addr()
                 .ok_or_else(|| Error::NoValidDestination(Box::new((*us.workload).clone())))?,
         };
@@ -902,7 +916,7 @@ impl OutboundConnection {
                 us.workload_socket_addr()
                     .ok_or_else(|| Error::NoValidDestination(Box::new((*us.workload).clone())))?,
             )),
-            InboundProtocol::TCP => None,
+            InboundProtocol::TCP | InboundProtocol::LegacyIstioMtls => None,
         };
 
         // For case no waypoint for both side and direct to remote node proxy
@@ -1575,6 +1589,78 @@ mod tests {
                 protocol: OutboundProtocol::TCP,
                 hbone_destination: "",
                 destination: "127.0.0.2:80",
+            }),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn select_next_hop_known_dest_legacy_mtls_require_mtls_refused() {
+        // A workload that requires mTLS but only accepts legacy istio mTLS must be refused,
+        // not sent plaintext.
+        run_select_next_hop(
+            "127.0.0.1",
+            "127.0.0.2:80",
+            XdsAddressType::Workload(XdsWorkload {
+                uid: "cluster1//v1/Pod/ns/test-legacy-mtls".to_string(),
+                name: "test-legacy-mtls".to_string(),
+                namespace: "ns".to_string(),
+                addresses: vec![Bytes::copy_from_slice(&[127, 0, 0, 2])],
+                tunnel_protocol: XdsProtocol::LegacyIstioMtls as i32,
+                require_mtls: true,
+                node: "remote-node".to_string(),
+                ..Default::default()
+            }),
+            None,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn select_next_hop_known_dest_legacy_mtls_without_require_mtls_plaintext() {
+        // A workload that accepts only legacy istio mTLS but does not require mTLS keeps
+        // today's behavior: direct plaintext.
+        run_select_next_hop(
+            "127.0.0.1",
+            "127.0.0.2:80",
+            XdsAddressType::Workload(XdsWorkload {
+                uid: "cluster1//v1/Pod/ns/test-legacy-mtls-lenient".to_string(),
+                name: "test-legacy-mtls-lenient".to_string(),
+                namespace: "ns".to_string(),
+                addresses: vec![Bytes::copy_from_slice(&[127, 0, 0, 2])],
+                tunnel_protocol: XdsProtocol::LegacyIstioMtls as i32,
+                node: "remote-node".to_string(),
+                ..Default::default()
+            }),
+            Some(ExpectedRequest {
+                protocol: OutboundProtocol::TCP,
+                hbone_destination: "",
+                destination: "127.0.0.2:80",
+            }),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn select_next_hop_known_dest_require_mtls_hbone_allowed() {
+        // require_mtls is satisfied by HBONE; the request proceeds.
+        run_select_next_hop(
+            "127.0.0.1",
+            "127.0.0.2:80",
+            XdsAddressType::Workload(XdsWorkload {
+                uid: "cluster1//v1/Pod/ns/test-require-mtls-hbone".to_string(),
+                name: "test-require-mtls-hbone".to_string(),
+                namespace: "ns".to_string(),
+                addresses: vec![Bytes::copy_from_slice(&[127, 0, 0, 2])],
+                tunnel_protocol: XdsProtocol::Hbone as i32,
+                require_mtls: true,
+                node: "remote-node".to_string(),
+                ..Default::default()
+            }),
+            Some(ExpectedRequest {
+                protocol: OutboundProtocol::HBONE,
+                hbone_destination: "127.0.0.2:80",
+                destination: "127.0.0.2:15008",
             }),
         )
         .await;

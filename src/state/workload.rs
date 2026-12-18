@@ -62,6 +62,11 @@ pub enum InboundProtocol {
     #[default]
     TCP,
     HBONE,
+    /// The workload accepts only legacy istio mTLS (a sidecar without HBONE support). Ztunnel
+    /// cannot originate legacy istio mTLS; direct sends fall back to plaintext with a warning,
+    /// or are refused when the workload sets require_mtls. Rejecting the workload at conversion
+    /// time would be worse: an unknown destination is forwarded as passthrough plaintext.
+    LegacyIstioMtls,
 }
 
 impl TryFrom<xds::istio::workload::TunnelProtocol> for InboundProtocol {
@@ -71,9 +76,9 @@ impl TryFrom<xds::istio::workload::TunnelProtocol> for InboundProtocol {
         match value {
             xds::istio::workload::TunnelProtocol::Hbone => Ok(InboundProtocol::HBONE),
             xds::istio::workload::TunnelProtocol::None => Ok(InboundProtocol::TCP),
-            xds::istio::workload::TunnelProtocol::LegacyIstioMtls => Err(WorkloadError::EnumParse(
-                "unsupported tunnel protocol: legacy istio mtls".to_string(),
-            )),
+            xds::istio::workload::TunnelProtocol::LegacyIstioMtls => {
+                Ok(InboundProtocol::LegacyIstioMtls)
+            }
         }
     }
 }
@@ -105,6 +110,10 @@ impl From<InboundProtocol> for OutboundProtocol {
         match value {
             InboundProtocol::HBONE => OutboundProtocol::HBONE,
             InboundProtocol::TCP => OutboundProtocol::TCP,
+            // Never sent: build_request refuses LegacyIstioMtls workloads before converting.
+            // TCP here keeps the conversion total without inventing an outbound protocol
+            // ztunnel cannot speak.
+            InboundProtocol::LegacyIstioMtls => OutboundProtocol::TCP,
         }
     }
 }
@@ -239,6 +248,10 @@ pub struct Workload {
 
     #[serde(default)]
     pub protocol: InboundProtocol,
+    // The workload requires mTLS: never send it plaintext, refuse instead when we
+    // cannot originate a transport that satisfies it (e.g. legacy istio mTLS).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub require_mtls: bool,
     #[serde(default)]
     pub network_mode: NetworkMode,
 
@@ -552,6 +565,7 @@ impl TryFrom<XdsWorkload> for (Workload, HashMap<String, PortList>) {
             protocol: InboundProtocol::try_from(xds::istio::workload::TunnelProtocol::try_from(
                 resource.tunnel_protocol,
             )?)?,
+            require_mtls: resource.require_mtls,
             network_mode: NetworkMode::from(xds::istio::workload::NetworkMode::try_from(
                 resource.network_mode,
             )?),

@@ -215,6 +215,7 @@ pub fn test_default_workload() -> Workload {
         waypoint: None,
         network_gateway: None,
         protocol: Default::default(),
+        require_mtls: false,
         network_mode: Default::default(),
         uid: "".into(),
         name: "".into(),

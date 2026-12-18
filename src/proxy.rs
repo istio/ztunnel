@@ -478,6 +478,11 @@ pub enum Error {
     #[error("no valid routing destination for workload: {0}")]
     NoValidDestination(Box<Workload>),
 
+    #[error(
+        "workload {0} requires mTLS, which ztunnel cannot satisfy for its tunnel protocol; refusing to send plaintext"
+    )]
+    MtlsRequired(Box<Workload>),
+
     #[error("no healthy upstream: {0}")]
     NoHealthyUpstream(SocketAddr),
 
