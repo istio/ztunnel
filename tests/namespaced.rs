@@ -289,7 +289,19 @@ mod namespaced {
             (BYTES_RECV, REQ_SIZE),
             (BYTES_SENT, HBONE_REQ_SIZE),
         ];
-        verify_metrics(&zt, &metrics, &source_labels()).await;
+        let labels = source_labels();
+        let m = verify_metrics(&zt, &metrics, &labels).await;
+        // both hbone legs report a tls group
+        let opened = m.query(CONNECTIONS_OPENED, &labels).unwrap_or_default();
+        assert_eq!(opened.len(), 1, "{}", m.dump());
+        for label in ["connection_tls_group", "connection_outer_tls_group"] {
+            assert_ne!(
+                opened[0].labels.get(label).unwrap(),
+                "unknown",
+                "{}",
+                m.dump()
+            );
+        }
 
         let sent = format!("{REQ_SIZE}");
         let recv = format!("{HBONE_REQ_SIZE}");
