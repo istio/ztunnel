@@ -294,9 +294,34 @@ async fn run_requests_test(
     .await;
 }
 
+fn hbone_metrics_assertions(metrics: ParsedMetrics) {
+    process_metrics_assertions(&metrics);
+    // both ends of the HBONE connection negotiated the same known TLS group
+    let group = |reporter: &str| {
+        let samples = metrics
+            .query(
+                "istio_tcp_connections_opened_total",
+                &HashMap::from([("reporter".to_string(), reporter.to_string())]),
+            )
+            .unwrap_or_default();
+        assert_eq!(samples.len(), 1, "{reporter}: {}", metrics.dump());
+        samples[0].labels["connection_tls_group"].to_string()
+    };
+    let source = group("source");
+    assert_ne!(source, "unknown", "{}", metrics.dump());
+    assert_eq!(group("destination"), source);
+}
+
 #[tokio::test]
 async fn test_hbone_request() {
-    run_request_test(TEST_WORKLOAD_HBONE, "").await;
+    run_requests_test(
+        TEST_WORKLOAD_HBONE,
+        "",
+        1,
+        Some(hbone_metrics_assertions),
+        false,
+    )
+    .await;
 }
 
 #[tokio::test]
