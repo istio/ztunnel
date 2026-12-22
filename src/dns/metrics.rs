@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use crate::metrics::evict::Evictable;
+use crate::metrics::evict::{Evictable, EvictionStats};
 use crate::metrics::{DefaultedUnknown, DeferRecorder, Recorder};
 
 use crate::state::workload::Workload;
@@ -41,6 +41,8 @@ pub struct Metrics {
     /// Usage of each label set; the same labels key every family.
     last_used: Arc<RwLock<HashMap<DnsLabels, Arc<Usage>>>>,
     epoch: Instant,
+    /// Label sets evicted so far.
+    evicted: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
@@ -117,6 +119,7 @@ impl Metrics {
             ttl,
             last_used: Default::default(),
             epoch: Instant::now(),
+            evicted: Default::default(),
         }
     }
 
@@ -172,6 +175,7 @@ impl Metrics {
                 }
                 !due
             });
+        self.evicted.fetch_add(evicted as u64, Ordering::Relaxed);
         evicted
     }
 }
@@ -179,6 +183,17 @@ impl Metrics {
 impl Evictable for Metrics {
     fn evict_idle(&self, ttl: Duration) -> Option<usize> {
         (!self.ttl.is_zero()).then(|| self.sweep(ttl))
+    }
+
+    fn eviction_stats(&self) -> Vec<EvictionStats> {
+        if self.ttl.is_zero() {
+            return vec![];
+        }
+        vec![EvictionStats {
+            group: "dns",
+            evicted: self.evicted.load(Ordering::Relaxed),
+            tracked: self.last_used.read().expect("dns metrics lock").len(),
+        }]
     }
 }
 
@@ -344,6 +359,16 @@ mod tests {
         m.evict_idle(Duration::from_secs(3600));
         assert!(m.requests.get(&a).is_some());
 
+        // A clone, like the one the scrape handler holds, shares the totals.
+        let stats = |evicted, tracked| {
+            vec![EvictionStats {
+                group: "dns",
+                evicted,
+                tracked,
+            }]
+        };
+        assert_eq!(m.clone().eviction_stats(), stats(0, 2));
+
         drop(m.pin(&b));
         assert_eq!(m.sweep(Duration::ZERO), 2);
         for l in [&a, &b] {
@@ -352,6 +377,7 @@ mod tests {
             assert!(m.forwarded_failures.get(l).is_none());
             assert!(m.forwarded_duration.get(l).is_none());
         }
+        assert_eq!(m.clone().eviction_stats(), stats(2, 0));
     }
 
     #[test]
@@ -374,5 +400,6 @@ mod tests {
         m.requests.get_or_create(&l).inc();
         assert_eq!(m.evict_idle(Duration::ZERO), None);
         assert!(m.requests.get(&l).is_some());
+        assert!(m.eviction_stats().is_empty());
     }
 }
