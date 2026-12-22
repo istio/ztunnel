@@ -941,31 +941,33 @@ pub(crate) mod tests {
         assert!(!downstream_shutdown.load(Ordering::SeqCst));
     }
 
-    #[test]
-    fn upstream_eof_shuts_down_downstream_without_yielding() {
-        let downstream_shutdown = std::sync::Arc::new(AtomicBool::new(false));
-        // The app has not closed, so its side reads nothing.
-        let downstream = Side(
-            ReadOnce(None),
-            RecordingWriter {
-                reset_on_write: false,
-                reset_on_shutdown: false,
-                shutdown: downstream_shutdown.clone(),
-            },
-        );
-        let upstream = Side(
-            ReadOnce(Some(Bytes::new())),
-            RecordingWriter {
-                reset_on_write: false,
-                reset_on_shutdown: false,
-                shutdown: Default::default(),
-            },
-        );
+    #[test_case::test_case(false; "upstream EOF")]
+    #[test_case::test_case(true; "downstream EOF")]
+    fn eof_shuts_down_other_side_without_yielding(downstream_eof: bool) {
+        let shutdown = std::sync::Arc::new(AtomicBool::new(false));
+        let side = |read, shutdown| {
+            Side(
+                ReadOnce(read),
+                RecordingWriter {
+                    reset_on_write: false,
+                    reset_on_shutdown: false,
+                    shutdown,
+                },
+            )
+        };
+        let eof = side(Some(Bytes::new()), Default::default());
+        // The other side has not closed, so it reads nothing.
+        let idle = side(None, shutdown.clone());
+        let (downstream, upstream) = if downstream_eof {
+            (eof, idle)
+        } else {
+            (idle, eof)
+        };
         let cr = connection_result();
         let mut copy = std::pin::pin!(copy_bidirectional(downstream, upstream, &cr));
         let mut cx = Context::from_waker(std::task::Waker::noop());
         assert!(copy.as_mut().poll(&mut cx).is_pending());
-        assert!(downstream_shutdown.load(Ordering::SeqCst));
+        assert!(shutdown.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
