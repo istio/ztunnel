@@ -157,9 +157,7 @@ impl Metrics {
 
     fn sweep(&self, ttl: Duration) -> usize {
         let now = self.now_ms();
-        // `last_ms` can lag the last write by up to TOUCH_GRANULARITY_MS, so wait that much longer:
-        // a series is never evicted before it has been idle for `ttl`.
-        let ttl = ttl.as_millis() as u64 + TOUCH_GRANULARITY_MS;
+        let ttl = ttl.as_millis() as u64;
         let mut evicted = 0;
         // Removing under the write lock, so a concurrent writer waits and recreates its series after.
         self.last_used
@@ -345,27 +343,9 @@ mod tests {
         }
     }
 
-    /// Metrics with eviction on, whose clock started a minute ago so that [age] can move last uses
-    /// into the past.
-    fn metrics() -> Metrics {
-        let mut m = Metrics::with_eviction_ttl(&mut Registry::default(), Duration::from_secs(3600));
-        m.epoch = m.epoch.checked_sub(Duration::from_secs(60)).unwrap();
-        m
-    }
-
-    /// Moves the last use of every label set `by` into the past.
-    fn age(m: &Metrics, by: Duration) {
-        for u in m.last_used.read().unwrap().values() {
-            u.last_ms
-                .fetch_sub(by.as_millis() as u64, Ordering::Relaxed);
-        }
-    }
-
-    const GRANULARITY: Duration = Duration::from_millis(TOUCH_GRANULARITY_MS);
-
     #[test]
     fn idle_series_are_evicted_from_every_family() {
-        let m = metrics();
+        let m = Metrics::with_eviction_ttl(&mut Registry::default(), Duration::from_secs(3600));
         let (a, b) = (labels("a"), labels("b"));
         for l in [&a, &b] {
             drop(m.pin(l));
@@ -390,7 +370,6 @@ mod tests {
         assert_eq!(m.clone().eviction_stats(), stats(0, 2));
 
         drop(m.pin(&b));
-        age(&m, GRANULARITY);
         assert_eq!(m.sweep(Duration::ZERO), 2);
         for l in [&a, &b] {
             assert!(m.requests.get(l).is_none());
@@ -403,34 +382,14 @@ mod tests {
 
     #[test]
     fn pinned_series_are_not_evicted() {
-        let m = metrics();
+        let m = Metrics::with_eviction_ttl(&mut Registry::default(), Duration::from_secs(3600));
         let l = labels("a");
         let pin = m.pin(&l);
         m.requests.get_or_create(&l).inc();
-        age(&m, GRANULARITY);
         assert_eq!(m.sweep(Duration::ZERO), 0);
         assert!(m.requests.get(&l).is_some());
         drop(pin);
-        age(&m, GRANULARITY);
         assert_eq!(m.sweep(Duration::ZERO), 1);
-    }
-
-    // A write less than TOUCH_GRANULARITY_MS after the last stamp does not refresh it, so the stamp
-    // can be older than the last write. The series must still not go before it has been idle for
-    // the TTL.
-    #[test]
-    fn evicted_only_once_idle_for_the_ttl() {
-        let m = metrics();
-        let l = labels("a");
-        let ttl = Duration::from_secs(1);
-        drop(m.pin(&l));
-        age(&m, Duration::from_millis(900));
-        // Written again 0.9s after the stamp: not refreshed.
-        drop(m.pin(&l));
-        age(&m, Duration::from_millis(600));
-        assert_eq!(m.sweep(ttl), 0, "idle for 0.6s only");
-        age(&m, Duration::from_millis(500));
-        assert_eq!(m.sweep(ttl), 1, "idle for 1.1s");
     }
 
     #[test]

@@ -789,8 +789,7 @@ async fn test_metrics_eviction_interval() {
         // The DNS proxy is on in test_config, so its metrics are a source too.
         assert_eq!(eviction(&m, "dns"), (0, Some(0)), "{}", m.dump());
 
-        // DNS proxy series are evicted by the timer too, once idle for the TTL plus the 1s
-        // granularity of their last-use stamp.
+        // DNS proxy series are evicted by the timer too.
         _ = app.dns_request("www.google.com.", true, false).await;
         assert_eventually(
             Duration::from_secs(10),
