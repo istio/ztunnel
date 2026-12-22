@@ -193,6 +193,10 @@ impl LocalWorkloadInformation {
         }
     }
 
+    pub fn state(&self) -> &DemandProxyState {
+        &self.state
+    }
+
     pub async fn get_workload(&self) -> Result<Arc<Workload>, Error> {
         get_workload(&self.state, self.wi.clone()).await
     }
@@ -439,6 +443,9 @@ pub enum Error {
     #[error("http status: {0}")]
     HttpStatus(http::StatusCode),
 
+    #[error("http status: {0} (upstream draining)")]
+    DrainingHttpStatus(http::StatusCode),
+
     #[error("expected method CONNECT, got {0}")]
     NonConnectMethod(String),
 
@@ -524,6 +531,21 @@ pub enum Error {
 }
 
 impl Error {
+    /// The peer's GOAWAY stopped this stream before the peer processed it, so it is safe to retry.
+    ///
+    /// h2 only reports a remote GOAWAY on a stream opened after it arrived (never sent) or above
+    /// its last stream id (RFC 9113 6.8). A stream the peer processed and then lost fails with a
+    /// transport error instead.
+    pub(crate) fn is_unprocessed_goaway(&self) -> bool {
+        matches!(self, Error::H2(e) if e.is_go_away() && e.is_remote())
+    }
+
+    /// A draining workload refused the CONNECT before it reached the app, so it is safe to retry
+    /// on another endpoint.
+    pub(crate) fn is_draining_refusal(&self) -> bool {
+        matches!(self, Error::DrainingHttpStatus(status) if status.is_server_error())
+    }
+
     /// The HBONE teardown that caused an aborted transport `e`, if any.
     pub(crate) fn from_teardown(e: &io::Error) -> Option<Error> {
         let teardown = e.get_ref()?.downcast_ref::<h2::Teardown>()?;
@@ -573,6 +595,9 @@ pub struct TraceParent {
 pub const BAGGAGE_HEADER: &str = "baggage";
 pub const TRACEPARENT_HEADER: &str = "traceparent";
 pub const X_FORWARDED_NETWORK_HEADER: &str = "x-forwarded-network";
+/// Set on CONNECT responses from a workload that is draining, so clients steer new connections
+/// away from it.
+pub const DRAINING_HEADER: &str = "x-istio-draining";
 
 impl TraceParent {
     pub fn header(&self) -> hyper::header::HeaderValue {

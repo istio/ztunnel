@@ -16,7 +16,7 @@ use crate::baggage::{Baggage, parse_baggage_header};
 use crate::config;
 use crate::identity::Identity;
 use crate::proxy::h2::{Teardown, TeardownCause};
-use crate::proxy::{BAGGAGE_HEADER, Error};
+use crate::proxy::{BAGGAGE_HEADER, DRAINING_HEADER, Error};
 use crate::tls::revocation::{self, RevocationHandle};
 use bytes::{Buf, Bytes};
 use h2::SendStream;
@@ -43,6 +43,23 @@ pub struct H2ConnectClient {
     wl_key: WorkloadKey,
     /// Set by the connection driver before it tears the connection down, for its streams to report.
     teardown: TeardownCause,
+    on_draining: Option<OnDraining>,
+}
+
+/// Called when a CONNECT response says the peer workload is draining.
+#[derive(Clone)]
+pub struct OnDraining(Arc<dyn Fn() + Send + Sync>);
+
+impl OnDraining {
+    pub fn new(f: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+}
+
+impl fmt::Debug for OnDraining {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("OnDraining")
+    }
 }
 
 #[derive(PartialEq, Eq, Hash, Clone, Debug)]
@@ -93,17 +110,18 @@ impl H2ConnectClient {
         self.stream_count.load(Ordering::SeqCst)
     }
 
-    pub fn ready_to_use(&mut self) -> bool {
+    /// Errs with h2's reason, such as the peer's GOAWAY, when it has one.
+    pub fn ready_to_use(&mut self) -> Result<(), Option<h2::Error>> {
         let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
         match self.sender.poll_ready(cx) {
-            Poll::Ready(Ok(_)) => true,
+            Poll::Ready(Ok(_)) => Ok(()),
             // We may have gotten GoAway, etc
-            Poll::Ready(Err(_)) => false,
+            Poll::Ready(Err(e)) => Err(Some(e)),
             Poll::Pending => {
                 // Given our current usage, I am not sure this can ever be the case.
                 // If it is, though, err on the safe side and do not use the connection
                 warn!("checked out connection is Pending, skipping");
-                false
+                Err(None)
             }
         }
     }
@@ -140,8 +158,17 @@ impl H2ConnectClient {
         futures::future::poll_fn(|cx| self.sender.poll_ready(cx)).await?;
         let (response, stream) = self.sender.send_request(req, false)?;
         let response = response.await?;
+        // Checked before the status: a draining peer also marks its errors.
+        let draining = response.headers().contains_key(DRAINING_HEADER);
+        if draining && let Some(on_draining) = &self.on_draining {
+            (on_draining.0)();
+        }
         if response.status() != 200 {
-            return Err(Error::HttpStatus(response.status()));
+            return Err(if draining {
+                Error::DrainingHttpStatus(response.status())
+            } else {
+                Error::HttpStatus(response.status())
+            });
         }
         let baggage = parse_baggage_header(response.headers().get_all(BAGGAGE_HEADER)).ok();
         Ok((stream, response.into_body(), baggage))
@@ -155,6 +182,7 @@ pub async fn spawn_connection(
     wl_key: WorkloadKey,
     revocation: Option<RevocationHandle>,
     teardown: TeardownCause,
+    on_draining: Option<OnDraining>,
 ) -> Result<H2ConnectClient, Error> {
     let mut builder = h2::client::Builder::new();
     builder
@@ -198,6 +226,7 @@ pub async fn spawn_connection(
         max_allowed_streams,
         wl_key,
         teardown,
+        on_draining,
     };
     Ok(c)
 }
@@ -291,6 +320,140 @@ mod tests {
             .unwrap()
     }
 
+    #[tokio::test]
+    async fn draining_error_response_marks_and_is_refusal() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            while let Some(Ok((_req, mut respond))) = conn.accept().await {
+                let resp = http::Response::builder()
+                    .status(503)
+                    .header(DRAINING_HEADER, "true")
+                    .body(())
+                    .unwrap();
+                respond.send_response(resp, true).unwrap();
+            }
+        });
+        let marked = Arc::new(AtomicBool::new(false));
+        let (_drain_tx, drain_rx) = tokio::sync::watch::channel(false);
+        let mut client = spawn_connection(
+            Arc::new(crate::test_helpers::test_config()),
+            client_io,
+            drain_rx,
+            wl_key(),
+            None,
+            TeardownCause::default(),
+            Some(OnDraining::new({
+                let marked = marked.clone();
+                move || marked.store(true, Ordering::SeqCst)
+            })),
+        )
+        .await
+        .unwrap();
+        let Err(err) = client.send_request(connect_request()).await else {
+            panic!("the CONNECT should fail");
+        };
+        assert!(err.is_draining_refusal(), "{err:?}");
+        assert!(marked.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn connect_after_goaway_is_unprocessed() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            conn.graceful_shutdown();
+            while let Some(Ok(_)) = conn.accept().await {}
+        });
+        let (_drain_tx, drain_rx) = tokio::sync::watch::channel(false);
+        let mut client = spawn_connection(
+            Arc::new(crate::test_helpers::test_config()),
+            client_io,
+            drain_rx,
+            wl_key(),
+            None,
+            TeardownCause::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while client.ready_to_use().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the client should see the GOAWAY");
+
+        let Err(err) = client.send_request(connect_request()).await else {
+            panic!("the CONNECT should fail");
+        };
+        assert!(err.is_unprocessed_goaway(), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn processed_connect_is_not_unprocessed_after_error_goaway() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            let (_req, _respond) = conn.accept().await.unwrap().unwrap();
+            conn.abrupt_shutdown(h2::Reason::INTERNAL_ERROR);
+            while let Some(Ok(_)) = conn.accept().await {}
+        });
+        let (_drain_tx, drain_rx) = tokio::sync::watch::channel(false);
+        let mut client = spawn_connection(
+            Arc::new(crate::test_helpers::test_config()),
+            client_io,
+            drain_rx,
+            wl_key(),
+            None,
+            TeardownCause::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        let Err(err) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.send_request(connect_request()),
+        )
+        .await
+        .expect("the CONNECT should resolve once the peer closes") else {
+            panic!("the CONNECT should fail");
+        };
+        assert!(!err.is_unprocessed_goaway(), "{err:?}");
+        let Err(err) = client.send_request(connect_request()).await else {
+            panic!("a CONNECT after the GOAWAY should fail");
+        };
+        assert!(err.is_unprocessed_goaway(), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn transport_failure_is_not_an_unprocessed_goaway() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client_io, fail) = crate::proxy::h2::tests::FailingTransport::new(client_io);
+        tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            while let Some(Ok(_)) = conn.accept().await {}
+        });
+        let (_drain_tx, drain_rx) = tokio::sync::watch::channel(false);
+        let mut client = spawn_connection(
+            Arc::new(crate::test_helpers::test_config()),
+            client_io,
+            drain_rx,
+            wl_key(),
+            None,
+            TeardownCause::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        crate::proxy::h2::tests::fail_transport(&fail, std::io::ErrorKind::BrokenPipe);
+        let Err(err) = client.send_request(connect_request()).await else {
+            panic!("the CONNECT should fail");
+        };
+        assert!(!err.is_unprocessed_goaway(), "{err:?}");
+    }
+
     // A stream that is not doing I/O still learns of the transport failure.
     #[tokio::test]
     async fn transport_failure_is_recorded() {
@@ -311,6 +474,7 @@ mod tests {
             wl_key(),
             None,
             TeardownCause::default(),
+            None,
         )
         .await
         .unwrap();
@@ -353,6 +517,7 @@ mod tests {
             wl_key(),
             None,
             TeardownCause::default(),
+            None,
         )
         .await
         .unwrap();
