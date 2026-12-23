@@ -212,6 +212,19 @@ impl ServerCertProvider for MockServerCertProvider {
 /// embeds as the issuer field in issued leaf certs and what `TEST_ROOT` sets for its subject.
 #[cfg(any(test, feature = "testing"))]
 pub fn crl_pem_revoking_cert(revoked_serial: &[u8]) -> String {
+    let next_update = time::OffsetDateTime::now_utc() + time::Duration::days(30);
+    crl_pem(revoked_serial, next_update)
+}
+
+/// Like [`crl_pem_revoking_cert`], but the CRL's `nextUpdate` has already passed.
+#[cfg(any(test, feature = "testing"))]
+pub fn expired_crl_pem_revoking_cert(revoked_serial: &[u8]) -> String {
+    let next_update = time::OffsetDateTime::now_utc() - time::Duration::days(1);
+    crl_pem(revoked_serial, next_update)
+}
+
+#[cfg(any(test, feature = "testing"))]
+fn crl_pem(revoked_serial: &[u8], next_update: time::OffsetDateTime) -> String {
     use rcgen::*;
 
     let ca_kp = KeyPair::from_pem(std::str::from_utf8(TEST_ROOT_KEY).unwrap()).unwrap();
@@ -222,8 +235,8 @@ pub fn crl_pem_revoking_cert(revoked_serial: &[u8]) -> String {
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     let now = time::OffsetDateTime::now_utc();
     let crl_params = CertificateRevocationListParams {
-        this_update: now,
-        next_update: now + time::Duration::days(30),
+        this_update: next_update - time::Duration::days(30),
+        next_update,
         crl_number: SerialNumber::from(1u64),
         issuing_distribution_point: None,
         revoked_certs: vec![RevokedCertParams {
