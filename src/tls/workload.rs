@@ -32,7 +32,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
-use webpki::{CertRevocationList, KeyUsage};
+use webpki::{CertRevocationList, ExpirationPolicy, KeyUsage};
 
 use crate::strng::Strng;
 use crate::tls;
@@ -349,6 +349,7 @@ impl ServerCertVerifier for IdentityVerifier {
             now,
             KeyUsage::server_auth(),
             &crls,
+            ExpirationPolicy::Enforce,
         )
         .map_err(webpki_error_to_rustls)?;
 
