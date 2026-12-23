@@ -74,7 +74,7 @@ hyper = { version = "1.10", features = ["full"] }
 hyper-rustls = { version = "0.27.9", default-features = false, features = ["logging", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["full"] }
 ipnet = { version = "2.12", features = ["serde"] }
-itertools = "0.15"
+itertools = "0.16"
 keyed_priority_queue = "0.4"
 libc = "0.2"
 log = "0.4"
