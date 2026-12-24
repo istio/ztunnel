@@ -18,6 +18,7 @@ use itertools::Itertools;
 use serde::{Deserializer, Serializer};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use tracing::{debug, trace};
 
@@ -873,7 +874,7 @@ struct RankedMatch<'a> {
 }
 
 /// Represents the reason a service was matched during lookup.
-/// Used with fold_while to implement priority-based service selection
+/// Used with try_fold to implement priority-based service selection
 /// with short-circuit on best match (namespace + primary hostname).
 ///
 /// Priority order (lower is better): Namespace > Canonical > First
@@ -898,7 +899,7 @@ impl<'a> From<ServiceMatch<'a>> for Option<&'a Arc<Service>> {
 }
 
 impl<'a> ServiceMatch<'a> {
-    /// Finds the best matching service from an iterator using fold_while.
+    /// Finds the best matching service from an iterator using try_fold.
     /// Short-circuits on Namespace match - the best possible result.
     /// Picks the best service among candidates sharing a key (VIP, CIDR-VIP, or hostname). Ranking:
     /// a service in `client_ns` first, then a `canonical` service, then one in `preferred_namespace`,
@@ -908,12 +909,12 @@ impl<'a> ServiceMatch<'a> {
         client_ns: Option<&Strng>,
         preferred_namespace: Option<&Strng>,
     ) -> Option<&'a Arc<Service>> {
-        services
-            .fold_while(ServiceMatch::None, |r, s| {
+        let (ControlFlow::Break(best) | ControlFlow::Continue(best)) =
+            services.try_fold(ServiceMatch::None, |r, s| {
                 if Some(&s.namespace) == client_ns {
-                    itertools::FoldWhile::Done(ServiceMatch::Namespace(s))
+                    ControlFlow::Break(ServiceMatch::Namespace(s))
                 } else if s.canonical {
-                    itertools::FoldWhile::Continue(ServiceMatch::Canonical(s))
+                    ControlFlow::Continue(ServiceMatch::Canonical(s))
                 } else {
                     // TODO: deprecate preferred_service_namespace
                     // https://github.com/istio/ztunnel/issues/1709
@@ -921,18 +922,15 @@ impl<'a> ServiceMatch<'a> {
                         && preferred_namespace == &s.namespace
                         && !matches!(r, ServiceMatch::Canonical(_))
                     {
-                        return itertools::FoldWhile::Continue(ServiceMatch::PreferredNamespace(s));
+                        return ControlFlow::Continue(ServiceMatch::PreferredNamespace(s));
                     }
                     match r {
-                        ServiceMatch::None => {
-                            itertools::FoldWhile::Continue(ServiceMatch::First(s))
-                        }
-                        _ => itertools::FoldWhile::Continue(r),
+                        ServiceMatch::None => ControlFlow::Continue(ServiceMatch::First(s)),
+                        _ => ControlFlow::Continue(r),
                     }
                 }
-            })
-            .into_inner()
-            .into()
+            });
+        best.into()
     }
 }
 

@@ -21,7 +21,7 @@ use crate::xds::istio::workload::{Port, PortList};
 use crate::{strng, xds};
 use bytes::Bytes;
 use ipnet::IpNet;
-use itertools::{Either, Itertools};
+use itertools::Either;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
@@ -33,7 +33,7 @@ use std::convert::Into;
 use std::default::Default;
 use std::fmt::Write;
 use std::net::IpAddr;
-use std::ops::Deref;
+use std::ops::{ControlFlow, Deref};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::{fmt, net};
@@ -325,7 +325,7 @@ impl Workload {
 }
 
 /// Represents the reason a workload was matched during headless pod DNS lookup.
-/// Used with fold_while to implement priority-based workload selection
+/// Used with try_fold to implement priority-based workload selection
 /// with short-circuit on best match (client namespace).
 ///
 /// Priority order (lower is better): NamespaceAndCluster > Namespace > Cluster > First
@@ -351,53 +351,52 @@ impl From<HeadlessServiceMatch> for Option<Arc<Workload>> {
 }
 
 impl HeadlessServiceMatch {
-    /// Finds the best matching workload from an iterator using fold_while.
+    /// Finds the best matching workload from an iterator using try_fold.
     /// Short-circuits on NamespaceAndCluster match - the best possible result.
     pub fn find_best_match(
         mut workloads: impl Iterator<Item = Arc<Workload>>,
         client_ns: &Strng,
         client_cluster_id: &Strng,
     ) -> Option<Arc<Workload>> {
-        workloads
-            .fold_while(HeadlessServiceMatch::None, |r, w| {
+        let (ControlFlow::Break(best) | ControlFlow::Continue(best)) =
+            workloads.try_fold(HeadlessServiceMatch::None, |r, w| {
                 let ns_match = &w.namespace == client_ns;
                 let cluster_match = &w.cluster_id == client_cluster_id;
 
                 if ns_match && cluster_match {
-                    itertools::FoldWhile::Done(HeadlessServiceMatch::NamespaceAndCluster(w))
+                    ControlFlow::Break(HeadlessServiceMatch::NamespaceAndCluster(w))
                 } else if cluster_match {
                     match r {
                         HeadlessServiceMatch::None | HeadlessServiceMatch::First(_) => {
-                            itertools::FoldWhile::Continue(HeadlessServiceMatch::Cluster(w))
+                            ControlFlow::Continue(HeadlessServiceMatch::Cluster(w))
                         }
                         HeadlessServiceMatch::Namespace(_) => {
                             // Old match must be from a different cluster due to the
                             // order of the match guards. Prefer pods from local cluster.
-                            itertools::FoldWhile::Continue(HeadlessServiceMatch::Cluster(w))
+                            ControlFlow::Continue(HeadlessServiceMatch::Cluster(w))
                         }
-                        HeadlessServiceMatch::Cluster(_) => itertools::FoldWhile::Continue(r),
+                        HeadlessServiceMatch::Cluster(_) => ControlFlow::Continue(r),
                         HeadlessServiceMatch::NamespaceAndCluster(_) => unreachable!(),
                     }
                 } else if ns_match {
                     match r {
                         HeadlessServiceMatch::None | HeadlessServiceMatch::First(_) => {
-                            itertools::FoldWhile::Continue(HeadlessServiceMatch::Namespace(w))
+                            ControlFlow::Continue(HeadlessServiceMatch::Namespace(w))
                         }
-                        HeadlessServiceMatch::Namespace(_) => itertools::FoldWhile::Continue(r),
+                        HeadlessServiceMatch::Namespace(_) => ControlFlow::Continue(r),
                         HeadlessServiceMatch::Cluster(_)
                         | HeadlessServiceMatch::NamespaceAndCluster(_) => unreachable!(),
                     }
                 } else {
                     match r {
                         HeadlessServiceMatch::None => {
-                            itertools::FoldWhile::Continue(HeadlessServiceMatch::First(w))
+                            ControlFlow::Continue(HeadlessServiceMatch::First(w))
                         }
-                        _ => itertools::FoldWhile::Continue(r),
+                        _ => ControlFlow::Continue(r),
                     }
                 }
-            })
-            .into_inner()
-            .into()
+            });
+        best.into()
     }
 }
 
