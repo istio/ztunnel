@@ -1121,6 +1121,8 @@ pub enum WorkloadError {
     PrefixParse(#[from] ipnet::PrefixLenError),
     #[error("unknown enum: {0}")]
     EnumParse(String),
+    #[error("invalid authorization policy: {0}")]
+    InvalidAuthorization(String),
     #[error("nonempty gateway address is missing address")]
     MissingGatewayAddress,
     #[error("decode error: {0}")]
