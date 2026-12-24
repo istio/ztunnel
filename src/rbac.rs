@@ -371,77 +371,73 @@ impl TryFrom<&Match> for RbacMatch {
     type Error = WorkloadError;
 
     fn try_from(resource: &Match) -> Result<Self, Self::Error> {
+        // Every field must convert successfully. Silently dropping a
+        // malformed entry would change the meaning of the policy: dropping
+        // a positive match (e.g. source_ips) widens an ALLOW rule to every
+        // source, and dropping a negative match widens a DENY exemption.
+        // Rejecting the whole policy keeps the previously applied one.
         Ok(RbacMatch {
-            namespaces: resource.namespaces.iter().filter_map(From::from).collect(),
-            not_namespaces: resource
-                .not_namespaces
-                .iter()
-                .filter_map(From::from)
-                .collect(),
+            namespaces: string_matches(&resource.namespaces)?,
+            not_namespaces: string_matches(&resource.not_namespaces)?,
             service_accounts: resource.service_accounts.iter().map(From::from).collect(),
             not_service_accounts: resource
                 .not_service_accounts
                 .iter()
                 .map(From::from)
                 .collect(),
-            principals: resource.principals.iter().filter_map(From::from).collect(),
-            not_principals: resource
-                .not_principals
-                .iter()
-                .filter_map(From::from)
-                .collect(),
-            source_ips: resource
-                .source_ips
-                .iter()
-                .filter_map(|a| a.try_into().ok())
-                .collect(),
-            not_source_ips: resource
-                .not_source_ips
-                .iter()
-                .filter_map(|a| a.try_into().ok())
-                .collect(),
-            destination_ips: resource
-                .destination_ips
-                .iter()
-                .filter_map(|a| a.try_into().ok())
-                .collect(),
-            not_destination_ips: resource
-                .not_destination_ips
-                .iter()
-                .filter_map(|a| a.try_into().ok())
-                .collect(),
-            destination_ports: resource
-                .destination_ports
-                .iter()
-                .map(|p| *p as u16)
-                .collect(),
-            not_destination_ports: resource
-                .not_destination_ports
-                .iter()
-                .map(|p| *p as u16)
-                .collect(),
+            principals: string_matches(&resource.principals)?,
+            not_principals: string_matches(&resource.not_principals)?,
+            source_ips: ip_nets(&resource.source_ips)?,
+            not_source_ips: ip_nets(&resource.not_source_ips)?,
+            destination_ips: ip_nets(&resource.destination_ips)?,
+            not_destination_ips: ip_nets(&resource.not_destination_ips)?,
+            destination_ports: ports(&resource.destination_ports)?,
+            not_destination_ports: ports(&resource.not_destination_ports)?,
         })
     }
+}
+
+fn string_matches(matches: &[XdsStringMatch]) -> Result<Vec<StringMatch>, WorkloadError> {
+    matches.iter().map(TryFrom::try_from).collect()
+}
+
+fn ip_nets(addresses: &[XdsAddress]) -> Result<Vec<IpNet>, WorkloadError> {
+    addresses.iter().map(TryFrom::try_from).collect()
+}
+
+fn ports(ports: &[u32]) -> Result<Vec<u16>, WorkloadError> {
+    ports
+        .iter()
+        .map(|p| {
+            u16::try_from(*p)
+                .map_err(|_| WorkloadError::InvalidAuthorization(format!("port {p} out of range")))
+        })
+        .collect()
 }
 
 impl TryFrom<&XdsAddress> for IpNet {
     type Error = WorkloadError;
     fn try_from(resource: &XdsAddress) -> Result<Self, Self::Error> {
-        Ok(IpNet::new(
-            byte_to_ip(&resource.address)?,
-            resource.length as u8,
-        )?)
+        // Do not truncate the prefix length: 256 + 8 must not become /8.
+        let length = u8::try_from(resource.length)
+            .map_err(|_| WorkloadError::PrefixParse(ipnet::PrefixLenError))?;
+        Ok(IpNet::new(byte_to_ip(&resource.address)?, length)?)
     }
 }
 
-impl From<&XdsStringMatch> for Option<StringMatch> {
-    fn from(resource: &XdsStringMatch) -> Self {
-        resource.match_type.as_ref().map(|m| match m {
-            MatchType::Exact(s) => StringMatch::Exact(s.into()),
-            MatchType::Prefix(s) => StringMatch::Prefix(s.into()),
-            MatchType::Suffix(s) => StringMatch::Suffix(s.into()),
-            MatchType::Presence(_) => StringMatch::Presence(),
-        })
+impl TryFrom<&XdsStringMatch> for StringMatch {
+    type Error = WorkloadError;
+
+    fn try_from(resource: &XdsStringMatch) -> Result<Self, Self::Error> {
+        match resource.match_type.as_ref() {
+            Some(MatchType::Exact(s)) => Ok(StringMatch::Exact(s.into())),
+            Some(MatchType::Prefix(s)) => Ok(StringMatch::Prefix(s.into())),
+            Some(MatchType::Suffix(s)) => Ok(StringMatch::Suffix(s.into())),
+            Some(MatchType::Presence(_)) => Ok(StringMatch::Presence()),
+            None => Err(WorkloadError::InvalidAuthorization(
+                "string match without a match type".to_string(),
+            )),
+        }
     }
 }
 
@@ -813,5 +809,146 @@ mod tests {
     #[test_case(StringMatch::Presence(), "", false; "presence mismatch")]
     fn string_match(matcher: StringMatch, matchee: &str, expect: bool) {
         assert_eq!(matcher.matches(matchee), expect)
+    }
+
+    #[test]
+    fn malformed_xds_match_is_rejected_not_dropped() {
+        use crate::xds::istio::security::{Action, Address, Clause, Match, Rule, Scope};
+        fn policy(m: Match) -> XdsRbac {
+            XdsRbac {
+                name: "p".into(),
+                namespace: "ns".into(),
+                scope: Scope::Global as i32,
+                action: Action::Allow as i32,
+                rules: vec![Rule {
+                    clauses: vec![Clause { matches: vec![m] }],
+                }],
+                dry_run: false,
+                extensions: vec![],
+            }
+        }
+        let bad_addr = || Address {
+            address: vec![10, 0, 0].into(),
+            length: 8,
+        };
+        let no_type = || crate::xds::istio::security::StringMatch { match_type: None };
+        // Dropping any of these would silently change the policy's meaning
+        // (e.g. an ALLOW restricted to 10.0.0.0/8 widening to every source),
+        // so conversion must fail and the update be rejected instead.
+        for (desc, m) in [
+            (
+                "source_ips bad address",
+                Match {
+                    source_ips: vec![bad_addr()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "not_source_ips bad address",
+                Match {
+                    not_source_ips: vec![bad_addr()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "destination_ips bad address",
+                Match {
+                    destination_ips: vec![bad_addr()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "not_destination_ips bad address",
+                Match {
+                    not_destination_ips: vec![bad_addr()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "prefix length too long for IPv4",
+                Match {
+                    source_ips: vec![Address {
+                        address: vec![10, 0, 0, 0].into(),
+                        length: 33,
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "prefix length must not truncate to /8",
+                Match {
+                    source_ips: vec![Address {
+                        address: vec![10, 0, 0, 0].into(),
+                        length: 256 + 8,
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "destination port must not truncate to 8080",
+                Match {
+                    destination_ports: vec![8080 + 65536],
+                    ..Default::default()
+                },
+            ),
+            (
+                "not_destination port out of range",
+                Match {
+                    not_destination_ports: vec![65536],
+                    ..Default::default()
+                },
+            ),
+            (
+                "namespace match without type",
+                Match {
+                    namespaces: vec![no_type()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "not_namespace match without type",
+                Match {
+                    not_namespaces: vec![no_type()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "principal match without type",
+                Match {
+                    principals: vec![no_type()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "not_principal match without type",
+                Match {
+                    not_principals: vec![no_type()],
+                    ..Default::default()
+                },
+            ),
+        ] {
+            assert!(
+                Authorization::try_from(policy(m)).is_err(),
+                "{desc} must be rejected"
+            );
+        }
+
+        // A well-formed policy still converts and matches as before.
+        let pol = Authorization::try_from(policy(Match {
+            namespaces: vec![crate::xds::istio::security::StringMatch {
+                match_type: Some(crate::xds::istio::security::string_match::MatchType::Exact(
+                    "namespace".into(),
+                )),
+            }],
+            source_ips: vec![Address {
+                address: vec![127, 0, 0, 0].into(),
+                length: 8,
+            }],
+            destination_ports: vec![8080],
+            ..Default::default()
+        }))
+        .unwrap();
+        assert!(pol.matches(&tls_conn()));
+        assert!(!pol.matches(&tls_conn_alt()));
     }
 }
