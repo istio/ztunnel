@@ -377,7 +377,18 @@ impl WorkloadCertificate {
         &self,
         crl_manager: Option<Arc<crate::tls::crl::CrlManager>>,
     ) -> Result<ServerConfig, Error> {
-        let td = self.cert.identity().map(|i| i.trust_domain().clone());
+        // The trust domain client certificates are held to is the one in our own identity, so a
+        // certificate we cannot read an identity from leaves nothing to check them against.
+        let td = self
+            .cert
+            .identity()
+            .ok_or_else(|| {
+                Error::CertificateParseError(
+                    "certificate has no SPIFFE identity to take a trust domain from".to_string(),
+                )
+            })?
+            .trust_domain()
+            .clone();
 
         // build the base client cert verifier with optional CRL support
         let mut builder = WebPkiClientVerifier::builder_with_provider(

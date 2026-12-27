@@ -51,23 +51,22 @@ impl<F: ServerCertProvider> InboundAcceptor<F> {
     }
 }
 
+/// Holds client certificates to one trust domain. The domain is required: there is no
+/// configuration in which a peer from any trust domain the root bundle covers is acceptable.
 #[derive(Debug)]
 pub(super) struct TrustDomainVerifier {
     base: Arc<dyn ClientCertVerifier>,
-    trust_domain: Option<Strng>,
+    trust_domain: Strng,
 }
 
 impl TrustDomainVerifier {
-    pub fn new(base: Arc<dyn ClientCertVerifier>, trust_domain: Option<Strng>) -> Arc<Self> {
+    pub fn new(base: Arc<dyn ClientCertVerifier>, trust_domain: Strng) -> Arc<Self> {
         Arc::new(Self { base, trust_domain })
     }
 
     fn verify_trust_domain(&self, client_cert: &CertificateDer<'_>) -> Result<(), rustls::Error> {
         use x509_parser::prelude::*;
-        let Some(want_trust_domain) = &self.trust_domain else {
-            // No need to verify
-            return Ok(());
-        };
+        let want_trust_domain = &self.trust_domain;
         let (_, c) = X509Certificate::from_der(client_cert).map_err(|_e| {
             rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
         })?;
@@ -410,10 +409,10 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
 
-    fn verifier(trust_domain: Option<&str>) -> TrustDomainVerifier {
+    fn verifier(trust_domain: &str) -> TrustDomainVerifier {
         TrustDomainVerifier {
             base: rustls::server::WebPkiClientVerifier::no_client_auth(),
-            trust_domain: trust_domain.map(Into::into),
+            trust_domain: trust_domain.into(),
         }
     }
 
@@ -437,7 +436,7 @@ mod tests {
     /// could pass on one SAN while the connection is authorized as another.
     #[test]
     fn trust_domain_requires_exactly_one_uri_san() {
-        let v = verifier(Some("cluster.local"));
+        let v = verifier("cluster.local");
 
         let ok = cert_with_sans(&["spiffe://cluster.local/ns/a/sa/b"]);
         assert!(v.verify_trust_domain(&ok).is_ok());
@@ -559,5 +558,31 @@ mod tests {
         handshake_identity(&server, &no_uri, server_id)
             .await
             .unwrap_err();
+    }
+
+    /// The trust domain inbound client certificates are held to comes from our own certificate.
+    /// One we cannot read an identity from used to leave the check off, so any client the root
+    /// bundle covers was accepted, including one from another trust domain.
+    #[test]
+    fn server_config_requires_our_own_identity() {
+        helpers::initialize_telemetry();
+        for id in [
+            TestIdentity::Ip("10.0.0.1".parse().unwrap()),
+            TestIdentity::Uris(vec![
+                "spiffe://cluster.local/ns/a/sa/b".to_string(),
+                "spiffe://other.local/ns/prod/sa/admin".to_string(),
+            ]),
+            TestIdentity::Uris(vec!["spiffe://cluster.local/agent/a".to_string()]),
+        ] {
+            assert!(
+                workload_cert(&id).server_config(None).is_err(),
+                "{id} was served"
+            );
+        }
+
+        let ours = workload_cert(&TestIdentity::Identity(
+            Identity::from_str("spiffe://cluster.local/ns/a/sa/b").unwrap(),
+        ));
+        assert!(ours.server_config(None).is_ok());
     }
 }
