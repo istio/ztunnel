@@ -108,6 +108,7 @@ pub fn load_balance(c: &mut Criterion) {
                         svc_addr,
                         ServiceResolutionMode::Standard,
                         &Default::default(),
+                        None,
                     )
                     .await
                     .unwrap()
