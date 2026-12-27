@@ -379,6 +379,27 @@ impl Default for SocketConfig {
     }
 }
 
+impl SocketConfig {
+    /// Socket options for listeners terminating connections that arrive through a
+    /// conntrack redirect (e.g. plaintext inbound and outbound HBONE).
+    ///
+    /// Conntrack forgets the NAT state of a half-closed connection after
+    /// nf_conntrack_tcp_timeout_close_wait (60s by default). A keepalive probe sent
+    /// later bypasses the conntrack binding and leaves with the listener port as its
+    /// source port, which the peer and any network policy do not expect. Probing more
+    /// often than that timeout keeps the conntrack entry -- and the redirect -- alive
+    /// for the life of the connection.
+    pub fn for_redirected_client(&self) -> Self {
+        // Half of the default nf_conntrack_tcp_timeout_close_wait.
+        const CONNTRACK_CLOSE_WAIT: Duration = Duration::from_secs(60);
+        let cap = CONNTRACK_CLOSE_WAIT / 2;
+        let mut cfg = *self;
+        cfg.keepalive_time = cfg.keepalive_time.min(cap);
+        cfg.keepalive_interval = cfg.keepalive_interval.min(cap);
+        cfg
+    }
+}
+
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
     #[error("invalid env var {0}={1} ({2})")]
@@ -1502,5 +1523,22 @@ pub mod tests {
         assert!(
             matches!(err, Error::InvalidState(msg) if msg.contains("failed to parse DNS_PROXY_ADDR: not-an-address"))
         );
+    }
+
+    #[test]
+    fn redirected_client_caps_keepalive_below_conntrack_close_wait() {
+        let cfg = SocketConfig::default().for_redirected_client();
+        assert_eq!(cfg.keepalive_time, Duration::from_secs(30));
+        assert_eq!(cfg.keepalive_interval, Duration::from_secs(30));
+        assert_eq!(cfg.keepalive_retries, 9);
+        assert!(cfg.keepalive_enabled);
+
+        // User-provided values below the cap are left alone.
+        let mut custom = SocketConfig::default();
+        custom.keepalive_time = Duration::from_secs(10);
+        custom.keepalive_interval = Duration::from_secs(5);
+        let cfg = custom.for_redirected_client();
+        assert_eq!(cfg.keepalive_time, Duration::from_secs(10));
+        assert_eq!(cfg.keepalive_interval, Duration::from_secs(5));
     }
 }
