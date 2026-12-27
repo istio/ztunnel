@@ -185,7 +185,16 @@ impl OutboundConnection {
         };
 
         let source_addr = socket::to_canonical(peer);
-        let dst_addr = socket::orig_dst_addr_or_default(&source_stream);
+        let dst_addr = match socket::orig_dst_addr_or_default(&source_stream) {
+            Ok(addr) => addr,
+            Err(e) => {
+                debug!(
+                    component = "outbound",
+                    "failed to get destination address, dropping connection: {}", e
+                );
+                return;
+            }
+        };
         self.proxy_to(source_stream, source_addr, dst_addr).await;
     }
 
