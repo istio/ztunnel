@@ -327,7 +327,7 @@ impl ProxyStateUpdateMutator {
             return;
         }
         if !state.services.remove(&name) {
-            warn!("tried to remove service, but it was not found");
+            debug!("tried to remove service, but it was not found");
         }
     }
 
