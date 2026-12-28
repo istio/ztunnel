@@ -939,7 +939,10 @@ impl TryFrom<&http::Uri> for HboneAddress {
 
     fn try_from(value: &http::Uri) -> Result<Self, Self::Error> {
         match value.to_string().parse::<SocketAddr>() {
-            Ok(addr) => Ok(HboneAddress::SocketAddr(addr)),
+            // Canonicalize, as every other destination ztunnel reads is, so an IPv4-mapped IPv6
+            // authority (::ffff:a.b.c.d) names the same address as the connection's own
+            // destination and as the addresses the PROXY header carries.
+            Ok(addr) => Ok(HboneAddress::SocketAddr(socket::to_canonical(addr))),
             Err(_) => {
                 let hbone_host = value
                     .host()
@@ -975,6 +978,32 @@ mod tests {
         assert_eq!(parse_forwarded_host(header), None);
         let header = r#"for=for;by=by;host=host;proto="pröto""#;
         assert_eq!(parse_forwarded_host(header), None);
+    }
+
+    #[test]
+    fn test_hbone_address_from_authority() {
+        for (authority, want) in [
+            (
+                "10.0.0.2:8080",
+                HboneAddress::SocketAddr("10.0.0.2:8080".parse().unwrap()),
+            ),
+            // An IPv4-mapped IPv6 authority is the IPv4 address.
+            (
+                "[::ffff:10.0.0.2]:8080",
+                HboneAddress::SocketAddr("10.0.0.2:8080".parse().unwrap()),
+            ),
+            (
+                "[fd00::2]:8080",
+                HboneAddress::SocketAddr("[fd00::2]:8080".parse().unwrap()),
+            ),
+            (
+                "server.default.svc.cluster.local:80",
+                HboneAddress::SvcHostname("server.default.svc.cluster.local".into(), 80),
+            ),
+        ] {
+            let uri: http::Uri = authority.parse().unwrap();
+            assert_eq!(HboneAddress::try_from(&uri).unwrap(), want, "{authority}");
+        }
     }
 
     #[test]

@@ -838,6 +838,8 @@ mod tests {
     const CLIENT_POD_IP: &str = "10.0.0.1";
 
     const SERVER_POD_IP: &str = "10.0.0.2";
+    // SERVER_POD_IP as the IPv4-mapped IPv6 literal a peer may put in the CONNECT authority.
+    const SERVER_POD_IP_V4_MAPPED: &str = "[::ffff:10.0.0.2]";
     const SERVER_SVC_IP: &str = "10.10.0.1";
 
     const SERVER_POD_HOSTNAME: &str = "server.default.svc.cluster.local";
@@ -950,6 +952,10 @@ mod tests {
     #[test_case(Waypoint::Service(WAYPOINT_POD_IP, None), WAYPOINT_POD_IP, SERVER_SVC_IP, TARGET_PORT, Some((WAYPOINT_POD_IP, TARGET_PORT, None)); "to service with waypoint referenced by pod")]
     #[test_case(Waypoint::Service(WAYPOINT_SVC_IP, None), WAYPOINT_POD_IP, SERVER_SVC_IP, TARGET_PORT, Some((WAYPOINT_POD_IP, TARGET_PORT, None)); "to service with waypint referenced by vip")]
     #[test_case(Waypoint::Service(WAYPOINT_SVC_IP, APP_TUNNEL_PROXY), WAYPOINT_POD_IP, SERVER_SVC_IP, TARGET_PORT, Some((WAYPOINT_POD_IP, PROXY_PORT, Some(SERVER_SVC_IP))); "to service with app tunnel")]
+    // An IPv4-mapped IPv6 authority names the same address as the connection's destination, and
+    // the PROXY header carries it in the same family as the source.
+    #[test_case(Waypoint::None, SERVER_POD_IP, SERVER_POD_IP_V4_MAPPED, TARGET_PORT, Some((SERVER_POD_IP, TARGET_PORT, None)); "ipv4-mapped target to workload no waypoint")]
+    #[test_case(Waypoint::Workload(WAYPOINT_SVC_IP, APP_TUNNEL_PROXY), WAYPOINT_POD_IP, SERVER_POD_IP_V4_MAPPED, TARGET_PORT, Some((WAYPOINT_POD_IP, PROXY_PORT, Some(SERVER_POD_IP))); "ipv4-mapped target to workload with app tunnel")]
     // Override port via app_protocol
     // Error cases
     #[test_case(Waypoint::None, SERVER_POD_IP, CLIENT_POD_IP, TARGET_PORT, None; "to server ip mismatch" )]
