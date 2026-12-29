@@ -671,7 +671,13 @@ impl OutboundConnection {
             let gateway_upstream = self
                 .pi
                 .state
-                .fetch_network_gateway(gateway, &source, target, deprioritized)
+                .fetch_network_gateway(
+                    gateway,
+                    &source,
+                    target,
+                    deprioritized,
+                    self.pi.resolver.as_ref(),
+                )
                 .await?;
             let hbone_target_destination = Some(HboneAddress::SvcHostname(
                 service.hostname.clone(),
@@ -744,7 +750,13 @@ impl OutboundConnection {
         {
             // if we have a waypoint for this svc, use it; otherwise route traffic normally
             if let Some(waypoint) = state
-                .fetch_service_waypoint(&target_service, &source_workload, target, deprioritized)
+                .fetch_service_waypoint(
+                    &target_service,
+                    &source_workload,
+                    target,
+                    deprioritized,
+                    self.pi.resolver.as_ref(),
+                )
                 .await?
             {
                 if waypoint.workload.network != source_workload.network {
@@ -790,6 +802,7 @@ impl OutboundConnection {
                 target,
                 ServiceResolutionMode::Standard,
                 deprioritized,
+                self.pi.resolver.as_ref(),
             )
             .await?
         else {
@@ -862,7 +875,13 @@ impl OutboundConnection {
         if !from_waypoint && service.is_none() {
             // For case upstream server has enabled waypoint
             let waypoint = state
-                .fetch_workload_waypoint(&us.workload, &source_workload, target, deprioritized)
+                .fetch_workload_waypoint(
+                    &us.workload,
+                    &source_workload,
+                    target,
+                    deprioritized,
+                    self.pi.resolver.as_ref(),
+                )
                 .await?;
             if let Some(waypoint) = waypoint {
                 let actual_destination = waypoint.workload_socket_addr().ok_or_else(|| {

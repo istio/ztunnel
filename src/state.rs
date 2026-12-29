@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::authpol_log;
+use crate::dns::resolver::Resolver as DnsResolver;
 use crate::identity::{Identity, SecretManager};
 use crate::proxy::{Error, OnDemandDnsLabels};
 use crate::rbac::Authorization;
@@ -34,9 +35,13 @@ use crate::{cert_fetcher, config, rbac, xds};
 use crate::{proxy, strng};
 use educe::Educe;
 use futures_util::FutureExt;
+use hickory_net::xfer::Protocol;
+use hickory_proto::op::{Message, MessageType, OpCode, Query};
+use hickory_proto::rr::{Name, RecordType};
 use hickory_resolver::TokioResolver;
 use hickory_resolver::config::*;
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_server::server::Request;
 use itertools::Itertools;
 use rand::prelude::IteratorRandom;
 use rand::seq::IndexedRandom;
@@ -734,6 +739,7 @@ impl DemandProxyState {
         src_workload: &Workload,
         original_target_address: SocketAddr,
         ip_family_restriction: Option<IpFamily>,
+        resolver: Option<&Arc<dyn DnsResolver + Send + Sync>>,
     ) -> Result<Option<IpAddr>, Error> {
         // If the user requested the pod by a specific IP, use that directly.
         if dst_workload
@@ -773,6 +779,7 @@ impl DemandProxyState {
             dst_workload,
             src_workload,
             original_target_address,
+            resolver,
         ))
         .await?;
         Ok(Some(ip))
@@ -783,12 +790,13 @@ impl DemandProxyState {
         workload: &Workload,
         src_workload: &Workload,
         original_target_address: SocketAddr,
+        resolver: Option<&Arc<dyn DnsResolver + Send + Sync>>,
     ) -> Result<IpAddr, Error> {
         let labels = OnDemandDnsLabels::new()
             .with_destination(workload)
             .with_source(src_workload);
         self.metrics.record_on_demand_dns(&labels);
-        self.resolve_on_demand_dns(workload, original_target_address)
+        self.resolve_on_demand_dns(workload, original_target_address, resolver)
             .await
     }
 
@@ -796,23 +804,35 @@ impl DemandProxyState {
         &self,
         workload: &Workload,
         original_target_address: SocketAddr,
+        resolver: Option<&Arc<dyn DnsResolver + Send + Sync>>,
     ) -> Result<IpAddr, Error> {
         let workload_uid = workload.uid.clone();
         let hostname = workload.hostname.clone();
         trace!(%hostname, "starting DNS lookup");
 
-        let resp = match self.dns_resolver.lookup_ip(hostname.as_str()).await {
-            Err(err) => {
-                warn!(?err,%hostname,"dns lookup failed");
-                return Err(Error::NoResolvedAddresses(workload_uid.to_string()));
+        let ips: Vec<IpAddr> = match resolver {
+            // Resolve through the proxy's DNS server so the query leaves from the
+            // pod's network namespace rather than ztunnel's.
+            Some(resolver) => {
+                self.lookup_hostname(resolver, workload, original_target_address)
+                    .await?
             }
-            Ok(resp) => resp,
+            None => {
+                let resp = match self.dns_resolver.lookup_ip(hostname.as_str()).await {
+                    Err(err) => {
+                        warn!(?err,%hostname,"dns lookup failed");
+                        return Err(Error::NoResolvedAddresses(workload_uid.to_string()));
+                    }
+                    Ok(resp) => resp,
+                };
+                trace!(%hostname, "dns lookup complete {resp:?}");
+                resp.iter().collect()
+            }
         };
-        trace!(%hostname, "dns lookup complete {resp:?}");
 
-        let (matching, unmatching): (Vec<_>, Vec<_>) = resp
-            .iter()
-            .partition(|record| record.is_ipv6() == original_target_address.is_ipv6());
+        let (matching, unmatching): (Vec<_>, Vec<_>) = ips
+            .into_iter()
+            .partition(|ip| ip.is_ipv6() == original_target_address.is_ipv6());
         // Randomly pick an IP, prefer to match the IP family of the downstream request.
         // Without this, we run into trouble in pure v4 or pure v6 environments.
         matching
@@ -820,6 +840,44 @@ impl DemandProxyState {
             .choose(&mut rand::rng())
             .or_else(|| unmatching.into_iter().choose(&mut rand::rng()))
             .ok_or_else(|| Error::EmptyResolvedAddresses(workload_uid.to_string()))
+    }
+
+    // Resolve a hostname through the given resolver, which is backed by the pod's
+    // network namespace. Queries both A and AAAA and returns all addresses found.
+    async fn lookup_hostname(
+        &self,
+        resolver: &Arc<dyn DnsResolver + Send + Sync>,
+        workload: &Workload,
+        client_addr: SocketAddr,
+    ) -> Result<Vec<IpAddr>, Error> {
+        let workload_uid = workload.uid.clone();
+        let hostname = workload.hostname.clone();
+        let name = Name::from_utf8(hostname.as_str())
+            .map_err(|_| Error::NoResolvedAddresses(workload_uid.to_string()))?;
+
+        let mut ips = Vec::new();
+        let mut failed = true;
+        for rr_type in [RecordType::A, RecordType::AAAA] {
+            let mut msg = Message::new(rand::random(), MessageType::Query, OpCode::Query);
+            msg.metadata.recursion_desired = true;
+            msg.add_query(Query::query(name.clone(), rr_type));
+            let wire_bytes = msg.to_vec().expect("dns query should serialize");
+            let request = Request::from_bytes(wire_bytes, client_addr, Protocol::Udp)
+                .expect("dns request should parse");
+            match resolver.lookup(&request).await {
+                Ok(resp) => {
+                    failed = false;
+                    ips.extend(resp.answers().filter_map(|rec| rec.data.ip_addr()));
+                }
+                Err(e) => {
+                    debug!(?e, %hostname, %rr_type, "dns lookup failed");
+                }
+            }
+        }
+        if failed {
+            return Err(Error::NoResolvedAddresses(workload_uid.to_string()));
+        }
+        Ok(ips)
     }
 
     // same as fetch_workload, but if the caller knows the workload is enroute already,
@@ -905,6 +963,7 @@ impl DemandProxyState {
         addr: SocketAddr,
         resolution_mode: ServiceResolutionMode,
         deprioritized: &DeprioritizedEndpoints,
+        resolver: Option<&Arc<dyn DnsResolver + Send + Sync>>,
     ) -> Result<Option<Upstream>, Error> {
         self.fetch_address(
             &network_addr(network.clone(), addr.ip()),
@@ -922,7 +981,7 @@ impl DemandProxyState {
             // Drop the lock
         };
         tracing::trace!(%addr, ?upstream, "fetch_upstream");
-        self.finalize_upstream(source_workload, addr, upstream)
+        self.finalize_upstream(source_workload, addr, upstream, resolver)
             .await
     }
 
@@ -931,6 +990,7 @@ impl DemandProxyState {
         source_workload: &Workload,
         original_target_address: SocketAddr,
         upstream: Option<UpstreamDestination>,
+        resolver: Option<&Arc<dyn DnsResolver + Send + Sync>>,
     ) -> Result<Option<Upstream>, Error> {
         let (wl, port, svc) = match upstream {
             Some(UpstreamDestination::UpstreamParts(wl, port, svc)) => (wl, port, svc),
@@ -944,6 +1004,7 @@ impl DemandProxyState {
                 source_workload,
                 original_target_address,
                 ip_family_restriction,
+                resolver,
             )
             .await?; // if we can't load balance just return the error
         let res = Upstream {
@@ -967,6 +1028,7 @@ impl DemandProxyState {
         source_workload: &Workload,
         original_destination_address: SocketAddr,
         deprioritized: &DeprioritizedEndpoints,
+        resolver: Option<&Arc<dyn DnsResolver + Send + Sync>>,
     ) -> Result<Upstream, Error> {
         let (res, target_address) = match &gw_address.destination {
             Destination::Address(ip) => {
@@ -1016,7 +1078,7 @@ impl DemandProxyState {
                 }
             }
         };
-        self.finalize_upstream(source_workload, target_address, res)
+        self.finalize_upstream(source_workload, target_address, res, resolver)
             .await?
             .ok_or_else(|| {
                 Error::UnknownNetworkGateway(format!("network gateway {gw_address:?} not found"))
@@ -1029,6 +1091,7 @@ impl DemandProxyState {
         source_workload: &Workload,
         original_destination_address: SocketAddr,
         deprioritized: &DeprioritizedEndpoints,
+        resolver: Option<&Arc<dyn DnsResolver + Send + Sync>>,
     ) -> Result<Upstream, Error> {
         // Waypoint can be referred to by an IP or Hostname.
         // Hostname is preferred as it is a more stable identifier.
@@ -1080,7 +1143,7 @@ impl DemandProxyState {
                 }
             }
         };
-        self.finalize_upstream(source_workload, target_address, res)
+        self.finalize_upstream(source_workload, target_address, res, resolver)
             .await?
             .ok_or_else(|| Error::UnknownWaypoint(format!("waypoint {gw_address:?} not found")))
     }
@@ -1091,6 +1154,7 @@ impl DemandProxyState {
         source_workload: &Workload,
         original_destination_address: SocketAddr,
         deprioritized: &DeprioritizedEndpoints,
+        resolver: Option<&Arc<dyn DnsResolver + Send + Sync>>,
     ) -> Result<Option<Upstream>, Error> {
         // Choose a weighted waypoint, else fall back to the single
         // `waypoint` field, preserving existing behavior.
@@ -1109,6 +1173,7 @@ impl DemandProxyState {
             source_workload,
             original_destination_address,
             deprioritized,
+            resolver,
         )
         .await
         .map(Some)
@@ -1120,6 +1185,7 @@ impl DemandProxyState {
         source_workload: &Workload,
         original_destination_address: SocketAddr,
         deprioritized: &DeprioritizedEndpoints,
+        resolver: Option<&Arc<dyn DnsResolver + Send + Sync>>,
     ) -> Result<Option<Upstream>, Error> {
         let Some(gw_address) = &wl.waypoint else {
             // no waypoint
@@ -1130,6 +1196,7 @@ impl DemandProxyState {
             source_workload,
             original_destination_address,
             deprioritized,
+            resolver,
         )
         .await
         .map(Some)
