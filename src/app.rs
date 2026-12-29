@@ -95,6 +95,14 @@ pub async fn build_with_cert(
     } else {
         None
     };
+    // Every source of metric series that are evicted once idle.
+    let evictable: Vec<Arc<dyn metrics::evict::Evictable>> =
+        std::iter::once(proxy_metrics.clone() as _)
+            .chain(dns_metrics.clone().map(|m| Arc::new(m) as _))
+            .collect();
+    if !config.metrics_eviction_ttl.is_zero() {
+        metrics::evict::EvictionCollector::register(istio_registry, evictable.clone());
+    }
 
     let (xds_tx, xds_rx) = tokio::sync::watch::channel(());
     // Create the manager that updates proxy state from XDS.
@@ -125,10 +133,9 @@ pub async fn build_with_cert(
         cert_manager.clone(),
     )
     .await
-    .context("admin server starts")?
-    .with_eviction(proxy_metrics.clone());
-    if let Some(m) = &dns_metrics {
-        admin_server = admin_server.with_eviction(Arc::new(m.clone()));
+    .context("admin server starts")?;
+    for m in &evictable {
+        admin_server = admin_server.with_eviction(m.clone());
     }
     let admin_address = admin_server.address();
 
@@ -244,14 +251,21 @@ pub async fn build_with_cert(
     admin_server.spawn();
 
     // Create and start the metrics server.
-    let metrics_server = metrics::Server::new(config.clone(), drain_rx.clone(), registry)
+    let mut metrics_server = metrics::Server::new(config.clone(), drain_rx.clone(), registry)
         .await
-        .context("stats server starts")?
-        .with_eviction(proxy_metrics.clone());
-    let metrics_server = match &dns_metrics {
-        Some(m) => metrics_server.with_eviction(Arc::new(m.clone())),
-        None => metrics_server,
-    };
+        .context("stats server starts")?;
+    if config.metrics_eviction_interval.is_zero() {
+        // Evict idle series on each scrape.
+        for m in &evictable {
+            metrics_server = metrics_server.with_eviction(m.clone());
+        }
+    } else {
+        // Evict on a timer instead, in the current tokio worker pool like the metrics server.
+        tokio::spawn(metrics::evict::evict_periodically(
+            config.clone(),
+            evictable,
+        ));
+    }
     let metrics_address = metrics_server.address();
     // Run the metrics sever in the current tokio worker pool.
     metrics_server.spawn();
