@@ -391,7 +391,8 @@ impl WorkloadCertificate {
             if !crls.is_empty() {
                 builder = builder
                     .with_crls(crls.iter().cloned())
-                    .allow_unknown_revocation_status(); // fail-open for unknown status
+                    .allow_unknown_revocation_status() // fail-open for unknown status
+                    .enforce_revocation_expiration();
             }
         }
 
@@ -887,6 +888,67 @@ mod test {
             .await
             .expect_err("connection should fail: intermediate cert is revoked");
         assert!(io_error_is_cert_revoked(&err));
+    }
+
+    /// An expired CRL must fail the handshake in both directions, even if it revokes nothing relevant.
+    #[tokio::test]
+    async fn expired_crl_rejects_handshake() {
+        helpers::initialize_telemetry();
+
+        let id = "spiffe://td/ns/n/sa/a";
+        let identity = TestIdentity::Identity(Identity::from_str(id).unwrap());
+        let workload = || {
+            let (key, cert) = crate::tls::mock::generate_test_certs_with_root(
+                &identity,
+                SystemTime::now(),
+                SystemTime::now() + Duration::from_secs(3600),
+                None,
+                TEST_ROOT_KEY,
+            );
+            WorkloadCertificate::new(key.as_bytes(), cert.as_bytes(), vec![TEST_ROOT]).unwrap()
+        };
+        let (server, client) = (workload(), workload());
+
+        let mut crl_file = NamedTempFile::new().unwrap();
+        crl_file
+            .write_all(crate::tls::mock::expired_crl_pem_revoking_cert(&[99]).as_bytes())
+            .unwrap();
+        crl_file.flush().unwrap();
+        let crl_mgr = Arc::new(
+            crate::tls::crl::CrlManager::new(
+                crl_file.path().to_path_buf(),
+                crate::test_helpers::helpers::test_proxy_metrics(),
+            )
+            .unwrap(),
+        );
+
+        for (server_crl, client_crl) in [(Some(crl_mgr.clone()), None), (None, Some(crl_mgr))] {
+            let inbound = server_crl.is_some();
+            let tls = TlsAcceptor::from(Arc::new(server.server_config(server_crl).unwrap()));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let (accepted, _) = listener.accept().await.unwrap();
+            let connector = OutboundConnector {
+                client_config: Arc::new(client.client_config(one_of(id), client_crl).unwrap()),
+            };
+            let (served, connected) = tokio::join!(tls.accept(accepted), connector.connect(stream));
+            // In TLS 1.3 the client finishes before the server verifies it, so check the verifying side.
+            let err = if inbound {
+                served
+                    .map(|_| ())
+                    .expect_err("inbound must reject an expired CRL")
+            } else {
+                connected
+                    .map(|_| ())
+                    .expect_err("outbound must reject an expired CRL")
+            };
+            assert!(
+                err.to_string()
+                    .contains("certificate revocation list expired"),
+                "unexpected error: {err}"
+            );
+        }
     }
 
     /// Split a PEM-built certificate into the three DER buffers that `from_der` takes.

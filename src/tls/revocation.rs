@@ -42,6 +42,9 @@ use webpki::{
 // which re-checks only the connections under the CA(s) whose subject DN matches CRL(s) issuer DN by
 // walking the issuer-keyed index rather than waking every connection.
 // webpki (`verify_cert_chain`) remains the sole judge of revocation.
+//
+// CRL expiry (nextUpdate) is enforced at handshake only. The re-checks here ignore it, because webpki
+// checks expiry before the serial and `CrlExpired` would mask `CertRevoked`.
 
 /// Inputs captured at handshake time to enforce CRL revocation on one HBONE tunnel.
 /// Captured because the peer chain is no longer retrievable once the h2 handshake consumes the `TlsStream`.
@@ -145,7 +148,8 @@ fn chain_is_revoked(
             roots,
             established, // use conn established time instead of current to avoid supurious CertExpired errors
             key_usage,
-            &crls
+            &crls,
+            ExpirationPolicy::Ignore,
         ),
         Err(webpki::Error::CertRevoked)
     )
@@ -180,6 +184,7 @@ fn revoked_after_reload(
             established,
             key_usage,
             crls_now,
+            ExpirationPolicy::Ignore,
         ),
         Err(webpki::Error::CertRevoked)
     )
@@ -200,6 +205,7 @@ pub fn verify_cert_chain(
     now: UnixTime,
     key_usage: KeyUsage,
     crls: &[CertRevocationList<'_>],
+    crl_expiration: ExpirationPolicy,
 ) -> Result<VerifiedChain, webpki::Error> {
     let algs = provider().signature_verification_algorithms;
     let ee = EndEntityCert::try_from(end_entity)?;
@@ -211,7 +217,7 @@ pub fn verify_cert_chain(
             .expect("non-empty CRL list")
             .with_depth(RevocationCheckDepth::Chain)
             .with_status_policy(UnknownStatusPolicy::Allow)
-            .with_expiration_policy(ExpirationPolicy::Ignore)
+            .with_expiration_policy(crl_expiration)
             .build()
     });
 
@@ -388,6 +394,7 @@ impl RevocationIndex {
                     conn.established,
                     conn.key_usage,
                     &crls,
+                    ExpirationPolicy::Ignore,
                 ) {
                     // insert with the verified chain
                     Ok(verified) => {
@@ -905,11 +912,21 @@ mod tests {
     /// A PEM CRL signed by `issuer` revoking the given serials.
     /// Loaded into crl manager.
     fn crl_pem_signed(issuer: &CaMaterial, crl_number: u64, revoked_serials: &[u64]) -> String {
+        let next_update = time::OffsetDateTime::now_utc() + time::Duration::days(30);
+        crl_pem_expiring(issuer, crl_number, revoked_serials, next_update)
+    }
+
+    fn crl_pem_expiring(
+        issuer: &CaMaterial,
+        crl_number: u64,
+        revoked_serials: &[u64],
+        next_update: time::OffsetDateTime,
+    ) -> String {
         use rcgen::*;
         let now = time::OffsetDateTime::now_utc();
         let params = CertificateRevocationListParams {
-            this_update: now,
-            next_update: now + time::Duration::days(30),
+            this_update: next_update - time::Duration::days(30),
+            next_update,
             crl_number: SerialNumber::from(crl_number),
             issuing_distribution_point: None,
             revoked_certs: revoked_serials
@@ -1172,6 +1189,32 @@ mod tests {
         )
         .await
         .expect("navigation must close the connection after its leaf is revoked");
+    }
+
+    /// Expiry is only enforced at handshake: a stale CRL still tears down what it revokes.
+    #[tokio::test]
+    async fn index_closes_connection_revoked_by_expired_crl() {
+        initialize_telemetry();
+        let root = gen_ca("test-root", 1);
+        let leaf = gen_leaf("spiffe://td/ns/n/sa/a", 2);
+
+        let mut roots = RootCertStore::empty();
+        roots.add(self_signed(&root)).unwrap();
+        let chain = vec![signed_by(&leaf, &root)];
+
+        let (mut crl_file, crl_mgr) = crl_manager_empty();
+        let mut handle = crl_mgr.register(conn_reg(chain, Arc::new(roots)));
+
+        let expired = time::OffsetDateTime::now_utc() - time::Duration::days(1);
+        write_crl(&mut crl_file, &crl_pem_expiring(&root, 1, &[2], expired));
+        crl_mgr.load_crl().unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_for_revocation(Some(&mut handle)),
+        )
+        .await
+        .expect("an expired CRL must still close connections it revokes");
     }
 
     /// A CRL reload closes an existing connection when it revokes an intermediate.
