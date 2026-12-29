@@ -52,20 +52,25 @@ impl<F: ServerCertProvider> InboundAcceptor<F> {
 }
 
 #[derive(Debug)]
+pub(super) enum TrustDomainValidation {
+    Any,
+    Domains(Vec<Strng>),
+}
+
+#[derive(Debug)]
 pub(super) struct TrustDomainVerifier {
     base: Arc<dyn ClientCertVerifier>,
-    trust_domain: Option<Strng>,
+    validation: TrustDomainValidation,
 }
 
 impl TrustDomainVerifier {
-    pub fn new(base: Arc<dyn ClientCertVerifier>, trust_domain: Option<Strng>) -> Arc<Self> {
-        Arc::new(Self { base, trust_domain })
+    pub fn new(base: Arc<dyn ClientCertVerifier>, validation: TrustDomainValidation) -> Arc<Self> {
+        Arc::new(Self { base, validation })
     }
 
     fn verify_trust_domain(&self, client_cert: &CertificateDer<'_>) -> Result<(), rustls::Error> {
         use x509_parser::prelude::*;
-        let Some(want_trust_domain) = &self.trust_domain else {
-            // No need to verify
+        let TrustDomainValidation::Domains(trust_domains) = &self.validation else {
             return Ok(());
         };
         let (_, c) = X509Certificate::from_der(client_cert).map_err(|_e| {
@@ -76,16 +81,13 @@ impl TrustDomainVerifier {
                 rustls::CertificateError::ApplicationVerificationFailure,
             )
         })?;
-        trace!(
-            "verifying client identities {ids:?} against trust domain {:?}",
-            want_trust_domain
-        );
+        trace!("verifying client identities {ids:?} against trust domains {trust_domains:?}");
         ids.iter()
-            .find(|id| id.trust_domain() == want_trust_domain)
+            .find(|id| trust_domains.contains(id.trust_domain()))
             .ok_or_else(|| {
                 rustls::Error::InvalidCertificate(rustls::CertificateError::Other(
                     rustls::OtherError(Arc::new(TlsError::SanTrustDomainError(
-                        want_trust_domain.to_string(),
+                        trust_domains.clone(),
                         ids.clone(),
                     ))),
                 ))
@@ -413,7 +415,9 @@ mod tests {
     fn verifier(trust_domain: Option<&str>) -> TrustDomainVerifier {
         TrustDomainVerifier {
             base: rustls::server::WebPkiClientVerifier::no_client_auth(),
-            trust_domain: trust_domain.map(Into::into),
+            validation: trust_domain.map_or(TrustDomainValidation::Any, |trust_domain| {
+                TrustDomainValidation::Domains(vec![trust_domain.into()])
+            }),
         }
     }
 
@@ -499,7 +503,7 @@ mod tests {
         client: &WorkloadCertificate,
         server_id: Identity,
     ) -> Result<Option<Identity>, io::Error> {
-        let acceptor = TlsAcceptor::from(Arc::new(server.server_config(None).unwrap()));
+        let acceptor = TlsAcceptor::from(Arc::new(server.server_config(None, None).unwrap()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let accepted = tokio::task::spawn(async move {

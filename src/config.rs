@@ -96,6 +96,7 @@ const HTTP2_FRAME_SIZE: &str = "HTTP2_FRAME_SIZE";
 const UNSTABLE_ENABLE_SOCKS5: &str = "UNSTABLE_ENABLE_SOCKS5";
 
 const CRL_PATH: &str = "CRL_PATH";
+const TRUST_DOMAINS_PATH: &str = "TRUST_DOMAINS_PATH";
 
 /// Placeholder substituted for config values that may carry credentials. Matches the
 /// wording istiod uses so redacted output looks the same across the control plane.
@@ -353,6 +354,9 @@ pub struct Config {
 
     // path to CRL file; if set, enables CRL checking
     pub crl_path: Option<PathBuf>,
+    // path to a JSON file listing trust domains accepted on inbound connections in addition to our own,
+    // formatted as {"trustDomains":[...]}; reloaded on change
+    pub trust_domains_path: Option<PathBuf>,
     pub enable_enhanced_baggage: bool,
 }
 
@@ -996,6 +1000,10 @@ pub fn construct_config(pc: ProxyConfig) -> Result<Config, Error> {
         ipv6_enabled,
 
         crl_path: env::var(CRL_PATH)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+        trust_domains_path: env::var(TRUST_DOMAINS_PATH)
             .ok()
             .filter(|s| !s.is_empty())
             .map(PathBuf::from),
