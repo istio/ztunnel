@@ -30,7 +30,7 @@ use super::{
 use crate::baggage::{baggage_header_val, parse_baggage_header};
 use crate::identity::Identity;
 
-use crate::config::Config;
+use crate::config::{Config, ProxyMode};
 use crate::drain::DrainWatcher;
 use crate::proxy::h2::server::{H2Request, RequestParts};
 use crate::proxy::metrics::{ConnectionOpen, Reporter};
@@ -617,6 +617,18 @@ impl Inbound {
         Ok(())
     }
 
+    /// True when the local workload is ztunnel itself, which is the case only for the listener
+    /// `ProxyFactory::create_ztunnel_self_proxy_listener` adds so that ztunnel's own internal
+    /// endpoints are reachable over HBONE. That listener runs in ztunnel's network namespace
+    /// rather than a proxied pod's, and it only exists in shared mode.
+    fn is_ztunnel_self_proxy(cfg: &Config, local_workload: &Workload) -> bool {
+        cfg.proxy_mode == ProxyMode::Shared
+            && cfg
+                .ztunnel_workload
+                .as_ref()
+                .is_some_and(|zt| zt.matches(local_workload))
+    }
+
     /// find_inbound_upstream determines the next hop for an inbound request.
     #[expect(clippy::type_complexity)]
     pub(super) fn find_inbound_upstream(
@@ -671,6 +683,16 @@ impl Inbound {
         // have access to the resolved service port.
         if cfg.illegal_ports.contains(&dest.port()) {
             return Err(Error::SelfCall);
+        }
+
+        // ztunnel's own inbound listener terminates in ztunnel's network namespace, which in
+        // shared mode is the host's, so `dest` names a port on the node and not a port of a
+        // proxied pod. Keep it to the endpoints that listener exists to expose.
+        if Self::is_ztunnel_self_proxy(cfg, local_workload)
+            && dest.port() != cfg.stats_addr.port()
+            && dest.port() != cfg.readiness_addr.port()
+        {
+            return Err(Error::NotZtunnelEndpoint(dest.port()));
         }
 
         // Application tunnel may override the port.
@@ -1024,6 +1046,95 @@ mod tests {
                 inbound_request.expect_err("could not build inbound request");
             }
         }
+    }
+
+    // The self-proxy listener terminates in ztunnel's own network namespace, so the HBONE target
+    // port must stay within what ztunnel serves there rather than any port on the node.
+    #[tokio::test]
+    async fn test_find_inbound_upstream_ztunnel_self_proxy() {
+        const ZTUNNEL_IP: &str = "10.0.0.9";
+        const ZTUNNEL_POD: &str = "ztunnel-abcde";
+
+        let mut proxy_state = state::ProxyState::new(None);
+        proxy_state.workloads.insert(Arc::new(Workload {
+            workload_ips: vec![ZTUNNEL_IP.parse().unwrap()],
+            protocol: InboundProtocol::HBONE,
+            uid: strng::format!("cluster1//v1/Pod/istio-system/{ZTUNNEL_POD}"),
+            name: ZTUNNEL_POD.into(),
+            namespace: "istio-system".into(),
+            service_account: "ztunnel".into(),
+            ..test_helpers::test_default_workload()
+        }));
+        let mut registry = Registry::default();
+        let metrics = Arc::new(crate::proxy::Metrics::new(&mut registry));
+        let state = DemandProxyState::new(
+            Arc::new(RwLock::new(proxy_state)),
+            None,
+            ResolverConfig::default(),
+            ResolverOpts::default(),
+            metrics,
+        );
+
+        let mut cfg = config::parse_config().unwrap();
+        cfg.proxy_mode = config::ProxyMode::Shared;
+        cfg.ztunnel_workload = Some(WorkloadInfo::new(
+            ZTUNNEL_POD.to_string(),
+            "istio-system".to_string(),
+            "ztunnel".to_string(),
+        ));
+
+        let local_wl = state
+            .fetch_workload_by_address(&NetworkAddress {
+                network: "".into(),
+                address: ZTUNNEL_IP.parse().unwrap(),
+            })
+            .await
+            .unwrap();
+        let conn = Connection {
+            src_identity: None,
+            src: format!("{CLIENT_POD_IP}:1234").parse().unwrap(),
+            dst_network: "".into(),
+            dst: format!("{ZTUNNEL_IP}:15008").parse().unwrap(),
+        };
+        let target =
+            |port: u16| HboneAddress::SocketAddr(format!("{ZTUNNEL_IP}:{port}").parse().unwrap());
+
+        // The metrics endpoint is what the listener is there for.
+        let stats_port = cfg.stats_addr.port();
+        let upstream =
+            Inbound::find_inbound_upstream(&cfg, &state, &conn, &local_wl, &target(stats_port))
+                .expect("ztunnel serves its stats port");
+        assert_eq!(
+            upstream.0,
+            SocketAddr::new(ZTUNNEL_IP.parse().unwrap(), stats_port)
+        );
+
+        // Anything else is an unrelated listener on the node, such as the kubelet.
+        Inbound::find_inbound_upstream(&cfg, &state, &conn, &local_wl, &target(10250))
+            .expect_err("ztunnel does not serve the kubelet port");
+
+        // A pod proxied by the same ztunnel keeps every port, since its inbound terminates
+        // inside that pod.
+        let server_state = test_state(Waypoint::None).expect("state setup");
+        let server_wl = server_state
+            .fetch_workload_by_address(&NetworkAddress {
+                network: "".into(),
+                address: SERVER_POD_IP.parse().unwrap(),
+            })
+            .await
+            .unwrap();
+        let server_conn = Connection {
+            dst: format!("{SERVER_POD_IP}:15008").parse().unwrap(),
+            ..conn
+        };
+        Inbound::find_inbound_upstream(
+            &cfg,
+            &server_state,
+            &server_conn,
+            &server_wl,
+            &HboneAddress::SocketAddr(format!("{SERVER_POD_IP}:10250").parse().unwrap()),
+        )
+        .expect("a proxied pod owns every port in its own namespace");
     }
 
     // Creates a test state for the `DemandProxyState` with predefined services and workloads.

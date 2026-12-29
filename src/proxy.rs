@@ -501,6 +501,9 @@ pub enum Error {
     #[error("attempted recursive call to ourselves")]
     SelfCall,
 
+    #[error("ztunnel does not serve port {0}")]
+    NotZtunnelEndpoint(u16),
+
     #[error("no gateway address: {0}")]
     NoGatewayAddress(Box<Workload>),
 
