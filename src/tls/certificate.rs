@@ -960,7 +960,24 @@ mod test {
         }
     }
 
-    /// Inbound: a client with an extended ID in the server's trust domain is accepted.
+    /// Outbound: a server with an `Identity::Other` ID only satisfies an expectation of that ID.
+    #[tokio::test]
+    async fn other_spiffe_id_outbound() {
+        helpers::initialize_telemetry();
+        let client = cert_for("spiffe://td/ns/n/sa/client");
+        let server = cert_for("spiffe://td/sa/a/ns/n");
+        let cases = [
+            ("spiffe://td/ns/n/sa/a", false),
+            ("spiffe://td/sa/a/ns/n", true),
+            ("spiffe://td/sa/b/ns/n", false),
+        ];
+        for (expected, ok) in cases {
+            let res = handshake(&server, &client, one_of(expected)).await;
+            assert_eq!(res.is_ok(), ok, "{expected}: {res:?}");
+        }
+    }
+
+    /// Inbound: a client with any valid SPIFFE ID in the server's trust domain is accepted.
     #[tokio::test]
     async fn extended_spiffe_id_inbound() {
         helpers::initialize_telemetry();
@@ -969,9 +986,11 @@ mod test {
             ("spiffe://td/tenant/t1/ns/n/sa/client", true),
             ("spiffe://td/tenant-1/ns/n/sa/client", true),
             ("spiffe://td2/tenant/t1/ns/n/sa/client", false),
-            ("spiffe://td/team/ns/ns/n/sa/client", false),
-            ("spiffe://td/sa/client/ns/n", false),
-            ("spiffe://td/actor/ws1/bot", false),
+            ("spiffe://td/team/ns/ns/n/sa/client", true),
+            ("spiffe://td/sa/client/ns/n", true),
+            ("spiffe://td/actor/ws1/bot", true),
+            ("spiffe://td2/actor/ws1/bot", false),
+            ("spiffe://td/actor/../bot", false),
         ];
         for (id, ok) in cases {
             let res = handshake(&server, &cert_for(id), one_of("spiffe://td/ns/n/sa/a")).await;

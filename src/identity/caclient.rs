@@ -296,7 +296,7 @@ pub mod mock {
             key: &CacheKey,
         ) -> Result<tls::WorkloadCertificate, Error> {
             let id = key.identity();
-            let (td, ns) = (id.trust_domain(), id.namespace());
+            let (td, ns) = (id.trust_domain(), id.namespace().unwrap());
             if td == "error" {
                 return Err(match ns.as_str() {
                     "forgotten" => Error::Forgotten,

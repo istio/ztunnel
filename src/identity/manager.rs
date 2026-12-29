@@ -70,6 +70,9 @@ pub enum Identity {
         service_account: Strng,
         id: Strng,
     },
+    /// Any other valid SPIFFE ID with a path, for example `spiffe://td/actor/ws1/bot`. It has no
+    /// namespace or service account.
+    Other { trust_domain: Strng, id: Strng },
 }
 
 impl EncodeLabelValue for Identity {
@@ -126,7 +129,10 @@ impl Identity {
                 service_account: sa.into(),
                 id: s.into(),
             }),
-            None => Err(Spiffe(s.to_string())),
+            None => Ok(Identity::Other {
+                trust_domain: parsed.trust_domain_name().into(),
+                id: s.into(),
+            }),
         }
     }
 }
@@ -161,7 +167,7 @@ impl fmt::Display for Identity {
                 f,
                 "spiffe://{trust_domain}/ns/{namespace}/sa/{service_account}"
             ),
-            Identity::Extended { id, .. } => f.write_str(id),
+            Identity::Extended { id, .. } | Identity::Other { id, .. } => f.write_str(id),
         }
     }
 }
@@ -182,32 +188,38 @@ impl Identity {
                 namespace,
                 service_account,
             } => strng::format!("spiffe://{trust_domain}/ns/{namespace}/sa/{service_account}"),
-            Identity::Extended { id, .. } => id.clone(),
+            Identity::Extended { id, .. } | Identity::Other { id, .. } => id.clone(),
         }
     }
 
     pub fn trust_domain(&self) -> &Strng {
         match self {
-            Identity::Spiffe { trust_domain, .. } | Identity::Extended { trust_domain, .. } => {
-                trust_domain
-            }
+            Identity::Spiffe { trust_domain, .. }
+            | Identity::Extended { trust_domain, .. }
+            | Identity::Other { trust_domain, .. } => trust_domain,
         }
     }
 
-    pub fn namespace(&self) -> &Strng {
+    /// The namespace, or `None` for an [`Identity::Other`] ID.
+    pub fn namespace(&self) -> Option<&Strng> {
         match self {
-            Identity::Spiffe { namespace, .. } | Identity::Extended { namespace, .. } => namespace,
+            Identity::Spiffe { namespace, .. } | Identity::Extended { namespace, .. } => {
+                Some(namespace)
+            }
+            Identity::Other { .. } => None,
         }
     }
 
-    pub fn service_account(&self) -> &Strng {
+    /// The service account, or `None` for an [`Identity::Other`] ID.
+    pub fn service_account(&self) -> Option<&Strng> {
         match self {
             Identity::Spiffe {
                 service_account, ..
             }
             | Identity::Extended {
                 service_account, ..
-            } => service_account,
+            } => Some(service_account),
+            Identity::Other { .. } => None,
         }
     }
 
@@ -2182,7 +2194,10 @@ mod tests {
             })
         );
         assert_matches!(Identity::from_str("td/ns/ns/sa/sa"), Err(_));
-        assert_matches!(Identity::from_str("spiffe://td/ns/ns/sa"), Err(_));
+        assert_matches!(
+            Identity::from_str("spiffe://td/ns/ns/sa"),
+            Ok(Identity::Other { .. })
+        );
         assert_matches!(Identity::from_str("spiffe://td/ns/ns/sa/sa/"), Err(_));
         assert_matches!(Identity::from_str("spiffe://td/ns/ns/foobar/sa/"), Err(_));
     }
@@ -2193,17 +2208,6 @@ mod tests {
     #[test_case::test_case("spiffe://td/ns/prod/env/e1/sa/api", Some(("td", "prod", "api")); "pair between")]
     #[test_case::test_case("spiffe://td/ns/prod/x/sa/api/y", Some(("td", "prod", "api")); "segments between and after")]
     #[test_case::test_case("spiffe://td/ns/prod/sa/api/env/prod", Some(("td", "prod", "api")); "pair after")]
-    #[test_case::test_case("spiffe://td/sa/api/ns/prod", None; "sa before ns")]
-    #[test_case::test_case("spiffe://td/ns/a/ns/b/sa/api", None; "duplicate ns")]
-    #[test_case::test_case("spiffe://td/ns/prod/sa/a/sa/b", None; "duplicate sa")]
-    #[test_case::test_case("spiffe://td/team/ns/ns/prod/sa/api", None; "ns as a value")]
-    #[test_case::test_case("spiffe://td/ns/prod/sa/api/team/sa", None; "sa as a value")]
-    #[test_case::test_case("spiffe://td/x/ns/sa/sa/api", None; "ns value is sa")]
-    #[test_case::test_case("spiffe://td/x/ns/sa/api", None; "ns value is the sa segment")]
-    #[test_case::test_case("spiffe://td/tenant/t1/ns/prod", None; "no sa")]
-    #[test_case::test_case("spiffe://td/x/ns/prod/sa", None; "sa without value")]
-    #[test_case::test_case("spiffe://td/k/ns/v/sa", None; "ns and sa only as values")]
-    #[test_case::test_case("spiffe://td/actor/ws1/bot", None; "no ns or sa")]
     #[test_case::test_case("spiffe://TD/t/x/ns/prod/sa/api", None; "upper-case trust domain")]
     #[test_case::test_case("spiffe://td/t/../ns/prod/sa/api", None; "dot segment")]
     #[test_case::test_case("spiffe://td/t/%41/ns/prod/sa/api", None; "percent encoding")]
@@ -2231,16 +2235,48 @@ mod tests {
         assert_eq!(serde_json::to_string(&got).unwrap(), format!("\"{s}\""));
     }
 
+    // Valid SPIFFE IDs that parse as `Identity::Other`.
+    #[test_case::test_case("spiffe://td/sa/api/ns/prod"; "sa before ns")]
+    #[test_case::test_case("spiffe://td/ns/a/ns/b/sa/api"; "duplicate ns")]
+    #[test_case::test_case("spiffe://td/ns/prod/sa/a/sa/b"; "duplicate sa")]
+    #[test_case::test_case("spiffe://td/team/ns/ns/prod/sa/api"; "ns as a value")]
+    #[test_case::test_case("spiffe://td/ns/prod/sa/api/team/sa"; "sa as a value")]
+    #[test_case::test_case("spiffe://td/x/ns/sa/sa/api"; "ns value is sa")]
+    #[test_case::test_case("spiffe://td/x/ns/sa/api"; "ns value is the sa segment")]
+    #[test_case::test_case("spiffe://td/tenant/t1/ns/prod"; "no sa")]
+    #[test_case::test_case("spiffe://td/ns/ate/agent/a1"; "ns without sa")]
+    #[test_case::test_case("spiffe://td/x/ns/prod/sa"; "sa without value")]
+    #[test_case::test_case("spiffe://td/k/ns/v/sa"; "ns and sa only as values")]
+    #[test_case::test_case("spiffe://td/actor/ws1/bot"; "no ns or sa")]
+    fn other_identity_from_string(s: &str) {
+        let got = Identity::from_str(s).unwrap();
+        let want = Identity::Other {
+            trust_domain: "td".into(),
+            id: s.into(),
+        };
+        assert_eq!(got, want);
+        assert_eq!((got.namespace(), got.service_account()), (None, None));
+        assert_eq!(got.to_string(), s);
+        assert_eq!(got.to_strng(), s);
+        assert_eq!(serde_json::to_string(&got).unwrap(), format!("\"{s}\""));
+    }
+
     #[test]
     fn extended_identity_disabled() {
         assert_matches!(
             Identity::parse("spiffe://td/ns/n/sa/a", false),
             Ok(Identity::Spiffe { .. })
         );
-        assert_matches!(Identity::parse("spiffe://td/t/x/ns/n/sa/a", false), Err(_));
+        for id in ["spiffe://td/t/x/ns/n/sa/a", "spiffe://td/actor/ws1/bot"] {
+            assert_matches!(Identity::parse(id, false), Err(_));
+        }
         assert_matches!(
             Identity::parse("spiffe://td/t/x/ns/n/sa/a", true),
             Ok(Identity::Extended { .. })
+        );
+        assert_matches!(
+            Identity::parse("spiffe://td/actor/ws1/bot", true),
+            Ok(Identity::Other { .. })
         );
     }
 
@@ -2252,6 +2288,9 @@ mod tests {
     #[test_case::test_case("spiffe://td/t/1/ns/n/sa/a", "spiffe://td/t/1/ns/n/sa/a", true; "extended expectation, same")]
     #[test_case::test_case("spiffe://td/t/2/ns/n/sa/a", "spiffe://td/t/1/ns/n/sa/a", false; "extended expectation, other pairs")]
     #[test_case::test_case("spiffe://td/ns/n/sa/a", "spiffe://td/t/1/ns/n/sa/a", false; "canonical, extended expectation")]
+    #[test_case::test_case("spiffe://td/sa/a/ns/n", "spiffe://td/ns/n/sa/a", false; "other, canonical expectation")]
+    #[test_case::test_case("spiffe://td/actor/ws1/bot", "spiffe://td/actor/ws1/bot", true; "other expectation, same")]
+    #[test_case::test_case("spiffe://td/actor/ws1/bot2", "spiffe://td/actor/ws1/bot", false; "other expectation, other ID")]
     fn identity_matches_expected(peer: &str, expected: &str, want: bool) {
         let peer = Identity::from_str(peer).unwrap();
         let expected = Identity::from_str(expected).unwrap();

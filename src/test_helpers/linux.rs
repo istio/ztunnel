@@ -509,8 +509,13 @@ impl<'a> TestWorkloadBuilder<'a> {
     }
 
     pub fn identity(mut self, identity: identity::Identity) -> Self {
-        self.w.workload.service_account = identity.service_account().clone();
-        self.w.workload.namespace = identity.namespace().clone();
+        let (Some(namespace), Some(service_account)) =
+            (identity.namespace(), identity.service_account())
+        else {
+            panic!("workload identity must have a namespace and service account: {identity}");
+        };
+        self.w.workload.service_account = service_account.clone();
+        self.w.workload.namespace = namespace.clone();
         self.w.workload.trust_domain = identity.trust_domain().clone();
         self
     }
