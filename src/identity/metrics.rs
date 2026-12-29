@@ -14,7 +14,7 @@
 
 use prometheus_client::{
     encoding::EncodeLabelSet,
-    metrics::{family::Family, gauge::Gauge},
+    metrics::{counter::Counter, family::Family, gauge::Gauge},
     registry::{Registry, Unit},
 };
 
@@ -44,6 +44,10 @@ impl CertExpiryLabels {
 #[derive(Default)]
 pub struct Metrics {
     pub cert_expiry_timestamp_seconds: Family<CertExpiryLabels, Gauge>,
+    /// Number of managed workload certificates currently revoked in loaded CRLs.
+    pub managed_certificates_revoked: Gauge,
+    /// Number of revocation episodes: times `managed_certificates_revoked` went from zero to non-zero
+    pub managed_certificate_revocation_episodes: Counter,
 }
 
 impl Metrics {
@@ -54,5 +58,59 @@ impl Metrics {
             Unit::Seconds,
             self.cert_expiry_timestamp_seconds.clone(),
         );
+
+        registry.register(
+            "managed_certificates_revoked",
+            "Number of managed workload certificates currently revoked in loaded CRLs (unstable)",
+            self.managed_certificates_revoked.clone(),
+        );
+        registry.register(
+            "managed_certificate_revocation_episodes",
+             "Number of times the number of workload certificates revoked in loaded CRLs went from zero to non-zero (unstable)", 
+             self.managed_certificate_revocation_episodes.clone()
+        );
+    }
+
+    /// Sync recovation metrics after a change in the set of revoked certificates.
+    pub fn update_managed_certificate_revocation_state(&self, prev_count: usize, new_count: usize) {
+        self.managed_certificates_revoked.set(new_count as i64);
+        if prev_count == 0 && new_count > 0 {
+            self.managed_certificate_revocation_episodes.inc();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::identity::metrics::Metrics;
+
+    #[test]
+    fn test_managed_certificate_revocation_episode_semantics() {
+        let metrics = Metrics::default();
+
+        // No-op: 0 -> 0
+        metrics.update_managed_certificate_revocation_state(0, 0);
+        assert_eq!(metrics.managed_certificates_revoked.get(), 0);
+        assert_eq!(metrics.managed_certificate_revocation_episodes.get(), 0);
+
+        // 0 -> 2: episode 1 starts
+        metrics.update_managed_certificate_revocation_state(0, 2);
+        assert_eq!(metrics.managed_certificates_revoked.get(), 2);
+        assert_eq!(metrics.managed_certificate_revocation_episodes.get(), 1);
+
+        // 2 -> 1: same episode
+        metrics.update_managed_certificate_revocation_state(2, 1);
+        assert_eq!(metrics.managed_certificates_revoked.get(), 1);
+        assert_eq!(metrics.managed_certificate_revocation_episodes.get(), 1);
+
+        // 1 -> 0: episode ends
+        metrics.update_managed_certificate_revocation_state(1, 0);
+        assert_eq!(metrics.managed_certificates_revoked.get(), 0);
+        assert_eq!(metrics.managed_certificate_revocation_episodes.get(), 1);
+
+        // 0 -> 1: episode 2 starts
+        metrics.update_managed_certificate_revocation_state(0, 1);
+        assert_eq!(metrics.managed_certificates_revoked.get(), 1);
+        assert_eq!(metrics.managed_certificate_revocation_episodes.get(), 2);
     }
 }

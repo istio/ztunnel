@@ -13,22 +13,25 @@
 // limitations under the License.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fmt::{Formatter, Write};
 use std::hash::{Hash, RandomState};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::EXTENDED_SPIFFE_IDS;
 use crate::identity::metrics::{CertExpiryLabels, Metrics as IdentityMetrics};
 
 use crate::config::ProxyMode;
+use crate::tls::crl::{CrlManager, check_own_cert_revocation};
 use async_trait::async_trait;
 
 use prometheus_client::encoding::{EncodeLabelValue, LabelValueEncoder};
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
+use rustls::pki_types::UnixTime;
+use tokio::sync::futures::Notified;
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::{Duration, Instant, sleep_until};
 
@@ -424,11 +427,242 @@ struct Worker {
     //
     // TODO: Change tls::Certs to use Instant instead of SystemTime.
     time_conv: crate::time::Converter,
-    // Maps each cache key to its certificate state (see [`CacheKey`]).
-    certs: Mutex<HashMap<CacheKey, CertChannel>>,
+    /// Certificates and their revocation state, under a single lock
+    registry: Mutex<CertificateRegistry>,
     // How many concurrent fetch_certificate calls can be pending at a time.
     concurrency: u16,
     metrics: Arc<IdentityMetrics>,
+
+    // CRL self-check dependencies, plus their readiness signal,
+    // injected post-construction via enable_crl_self_check().
+    crl_self_check: CrlSelfCheck,
+}
+
+// Groups dependencies needed for CRL self-check (own cert revocation detection).
+struct CrlSelfCheckDeps {
+    crl_manager: Arc<CrlManager>,
+    // Fires after each CRL reload, obtained from CrlManager::subscribe_reloads().
+    crl_reload_rx: watch::Receiver<u64>,
+}
+
+/// CRL self-check dependencies are injected post-construction because CrlManager
+/// is created after the worker.
+/// We use `OnceLock` to set them one time and `ready` to notify the worker so
+/// it can awake from `select!` and clone the reload receiver
+/// `set()` function does it all.
+#[derive(Default)]
+struct CrlSelfCheck {
+    /// Stored deps; empty until `enable_crl_self_check()` runs
+    deps: OnceLock<CrlSelfCheckDeps>,
+    /// One-shot wake up signal for the worker's selec! loop.
+    /// Rings when `deps` are stored
+    ready: tokio::sync::Notify,
+}
+
+impl CrlSelfCheck {
+    /// Stores the `deps`` and rings `ready`
+    /// `ready` is only notified on success, that is the first time the OnceLock is set
+    fn set(&self, deps: CrlSelfCheckDeps) -> Result<(), CrlSelfCheckDeps> {
+        let res = self.deps.set(deps);
+        if res.is_ok() {
+            self.ready.notify_one();
+        }
+        res
+    }
+
+    fn get(&self) -> Option<&CrlSelfCheckDeps> {
+        self.deps.get()
+    }
+
+    fn notified(&self) -> Notified<'_> {
+        self.ready.notified()
+    }
+}
+
+/// Certificate cache plus the revokation state derived from it.
+struct CertificateRegistry {
+    certs: HashMap<CacheKey, CertChannel>,
+    revoked: HashSet<CacheKey>,
+    metrics: Arc<IdentityMetrics>,
+}
+
+/// Result of opening a cache key:
+/// the receiver to wait on and whether the worker must be asked to fetch.
+struct OpenKey {
+    rx: watch::Receiver<CertState>,
+    request_fetch: bool,
+}
+
+impl CertificateRegistry {
+    fn new(metrics: Arc<IdentityMetrics>) -> Self {
+        Self {
+            certs: HashMap::new(),
+            revoked: HashSet::new(),
+            metrics,
+        }
+    }
+
+    fn has_key(&self, key: &CacheKey) -> bool {
+        self.certs.contains_key(key)
+    }
+
+    /// Opens a key creating its channel if needed.
+    /// Returns the receiver and whether the worker must be asked to fetch.
+    fn open(&mut self, key: &CacheKey, pri: Priority) -> OpenKey {
+        match self.certs.get(key) {
+            Some(channel) => {
+                let rx = channel.rx.clone();
+                let request_fetch = init_pri(&rx).is_some_and(|existing| pri > existing);
+                OpenKey { rx, request_fetch }
+            }
+            None => {
+                let (tx, rx) = watch::channel(CertState::Initializing(pri));
+                self.certs.insert(
+                    key.clone(),
+                    CertChannel {
+                        rx: rx.clone(),
+                        tx,
+                        expiry_metric: None,
+                    },
+                );
+                OpenKey {
+                    rx,
+                    request_fetch: true,
+                }
+            }
+        }
+    }
+
+    /// Publishes a fetch outcome for `key` and applies its revocation veredict
+    ///
+    /// `revoked` is the veredict for this publication:
+    /// - `Some(true)` -> identity revoked
+    /// - `Some(false)` -> clears any previous revocation
+    /// - None -> no new veredict was produced.
+    ///
+    /// Returns whether the cache key is still managed.
+    fn publish(&mut self, key: &CacheKey, certs: CertState, revoked: Option<bool>) -> bool {
+        let Some(state) = self.certs.get_mut(key) else {
+            return false;
+        };
+
+        if let CertState::Available(ref cert) = certs {
+            let expiry = cert
+                .cert
+                .expiration()
+                .not_after
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            state.set_expiry(expiry, &self.metrics.cert_expiry_timestamp_seconds, key);
+        }
+
+        // `apply_scan` relies on every revoked key holding a current certificate to validate it.
+        if revoked == Some(true) {
+            debug_assert!(
+                matches!(certs, CertState::Available(_)),
+                "a revoked veredict must publish an available certificate"
+            );
+        }
+        state.tx.send(certs).expect("state.rs cannot be gone");
+
+        if let Some(revoked) = revoked {
+            let prev_count = self.revoked.len();
+            self.set_revoked(key, revoked);
+            self.sync_revocation_metrics(prev_count);
+        }
+
+        true
+    }
+
+    /// Removes the certificate and is revocation state.
+    ///
+    /// Returns `true` when the key was managed
+    fn forget(&mut self, key: &CacheKey) -> bool {
+        if self.certs.remove(key).is_none() {
+            return false;
+        }
+        let prev_count = self.revoked.len();
+        self.set_revoked(key, false);
+        self.sync_revocation_metrics(prev_count);
+        true
+    }
+
+    /// Returns the certificate published for `key` if available
+    fn available_cert(&self, key: &CacheKey) -> Option<Arc<tls::WorkloadCertificate>> {
+        match &*self.certs.get(key)?.rx.borrow() {
+            CertState::Available(cert) => Some(Arc::clone(cert)),
+            _ => None,
+        }
+    }
+
+    /// Copies the keys and certificates that can be checked against a CRL.
+    fn snapshot(&self) -> Vec<(CacheKey, Arc<tls::WorkloadCertificate>)> {
+        self.certs
+            .iter()
+            .filter_map(|(key, channel)| match &*channel.rx.borrow() {
+                CertState::Available(cert) => Some((key.clone(), Arc::clone(cert))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Applies a CRL scan result, skipping keys whose certificate changed or disappeared
+    /// since the snapshot.
+    fn apply_scan(
+        &mut self,
+        scanned: &[(CacheKey, Arc<tls::WorkloadCertificate>)],
+        revoked_now: &HashSet<CacheKey>,
+    ) {
+        let prev_count = self.revoked.len();
+        for (key, scanned_cert) in scanned {
+            if !self.cert_is_current(key, scanned_cert) {
+                continue;
+            }
+            self.set_revoked(key, revoked_now.contains(key));
+        }
+        self.sync_revocation_metrics(prev_count);
+    }
+
+    /// Collects a projection over every cached key and its current state
+    fn collect<R>(&self, f: impl Fn(&CacheKey, &CertState) -> R) -> Vec<R> {
+        let mut ret = Vec::new();
+        for (key, chan) in self.certs.iter() {
+            ret.push(f(key, &chan.rx.borrow()));
+        }
+        ret
+    }
+
+    /// `true` when `scanned` is still the certificate published for `key`
+    fn cert_is_current(&self, key: &CacheKey, scanned: &Arc<tls::WorkloadCertificate>) -> bool {
+        self.certs
+            .get(key)
+            .is_some_and(|channel| match &*channel.rx.borrow() {
+                CertState::Available(cert) => Arc::ptr_eq(cert, scanned),
+                _ => false,
+            })
+    }
+
+    /// Adds or removes `key` from the revocation set, leaving metrics untouched.
+    fn set_revoked(&mut self, key: &CacheKey, revoked: bool) {
+        if revoked {
+            self.revoked.insert(key.clone());
+        } else {
+            self.revoked.remove(key);
+        }
+    }
+
+    /// Syncs the revocation metrics with the current set, given the size before the change
+    fn sync_revocation_metrics(&self, prev_count: usize) {
+        self.metrics
+            .update_managed_certificate_revocation_state(prev_count, self.revoked.len());
+    }
+
+    /// Number of cached keys
+    #[cfg(any(test, feature = "testing"))]
+    fn len(&self) -> usize {
+        self.certs.len()
+    }
 }
 
 impl Worker {
@@ -440,12 +674,14 @@ impl Worker {
         if cfg.concurrency == 0 {
             panic!("concurrency cannot be 0, operations would block forever");
         }
+        let registry = Mutex::new(CertificateRegistry::new(cfg.metrics.clone()));
         let worker = Arc::new(Self {
             client,
             time_conv: cfg.time_conv,
             concurrency: cfg.concurrency,
-            certs: Default::default(),
+            registry,
             metrics: cfg.metrics,
+            crl_self_check: Default::default(),
         });
 
         // Process requests in the background. The task will terminate on its own when the
@@ -455,7 +691,7 @@ impl Worker {
     }
 
     async fn has_key(&self, key: &CacheKey) -> bool {
-        self.certs.lock().await.contains_key(key)
+        self.registry.lock().await.has_key(key)
     }
 
     // Manages certificate updates. Since all the work is done in a single task, the code is
@@ -491,6 +727,8 @@ impl Worker {
         // for other workloads. Kept separate from the `pending` KeyedPriorityKey for convenience.
         let mut pending_backoffs_by_key: HashMap<CacheKey, ExponentialBackoff> = HashMap::new();
 
+        // CRL-reload notification: cloned once when deps become available.
+        let mut crl_reload_rx: Option<watch::Receiver<u64>> = None;
         'main: loop {
             let next = pending.peek().map(|(_, PendingPriority(_, ts))| *ts);
             tokio::select! {
@@ -576,6 +814,8 @@ impl Worker {
                         },
                         res => res,
                     };
+                    // None => no news about this key, leave revoked as is.
+                    let mut revoked = None;
                     let (state, refresh_at) = match res {
                         Err(err) => {
                             // Check if we should retain the existing valid certificate
@@ -634,6 +874,9 @@ impl Worker {
                                 // we don't have a valid existing certificate
                                 None => {
                                     tracing::warn!(id = %key, "certificate fetch failed ({err}) and no valid existing certificate; will retry in {retry_delay:?} (backoff capped at {CERT_REFRESH_FAILURE_RETRY_DELAY_MAX_INTERVAL:?})");
+                                    if self.crl_self_check.get().is_some() {
+                                        revoked = Some(false);
+                                    }
                                     (CertState::Unavailable(err), refresh_at)
                                 }
                             }
@@ -643,6 +886,12 @@ impl Worker {
                             // Reset (pop and drop) the backoff on success.
                             pending_backoffs_by_key.remove(&key);
                             let certs: tls::WorkloadCertificate = certs; // Type annotation.
+
+                            // Check if new certs are in the CRLs
+                            revoked = self.crl_self_check.get().map(|deps| {
+                                check_own_cert_revocation(&certs, &deps.crl_manager, self.now_unix())
+                            });
+
                             // When the issuer rotates the certificate, the client asks for a
                             // fetch. The fetch at the expiry is only a fallback.
                             let refresh_at = if self.client.issuer_rotates() {
@@ -668,7 +917,8 @@ impl Worker {
                             (CertState::Available(Arc::new(certs)), refresh_at)
                         },
                     };
-                    if self.update_certs(&key, state).await {
+                    let still_managed =  self.update_certs(&key, state, revoked).await;
+                    if still_managed {
                         push_increase(&mut pending, key, PendingPriority(Priority::Background, refresh_at));
                     }
                 },
@@ -681,35 +931,35 @@ impl Worker {
                         (key, res)
                     });
                 },
+                // Handle CRL reload: check all managed certs against the new CRL set.
+                Ok(()) = async {
+                    match crl_reload_rx.as_mut() {
+                        Some(rx) => rx.changed().await.map_err(|_| ()),
+                        None => {std::future::pending::<Result<(),()>>().await}
+                    }
+                } => {
+                    if let Some(deps) = self.crl_self_check.get() {
+                        self.check_all_certs_against_crl(deps).await;
+                    }
+                },
+                // Wake up when CRL self-check deps become available
+                _ = self.crl_self_check.notified(), if crl_reload_rx.is_none() => {
+                    if let Some(deps) = self.crl_self_check.get() {
+                        crl_reload_rx = Some(deps.crl_reload_rx.clone());
+                    }
+                }
             };
         }
         // SecretManager dropped, drain remaining requests and terminate background processing.
         while fetches.next().await.is_some() {}
     }
 
-    // Returns whether the cache key is still managed.
-    async fn update_certs(&self, key: &CacheKey, certs: CertState) -> bool {
-        // Both errors (lack of entry in the `certs` map and a send error) are handled the same way
-        // (by returning false): either (a) there was no entry in the `certs` map due to a
-        // forget_certificate call some time ago or (b) a forget_certificate call was made and
-        // finished just after the lock was released (but before certs was sent)
-        match self.certs.lock().await.get_mut(key) {
-            Some(state) => {
-                if let CertState::Available(ref cert) = certs {
-                    let expiry = cert
-                        .cert
-                        .expiration()
-                        .not_after
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs() as i64;
-                    state.set_expiry(expiry, &self.metrics.cert_expiry_timestamp_seconds, key);
-                }
-                state.tx.send(certs).expect("state.rx cannot be gone");
-                true
-            }
-            None => false,
-        }
+    /// Publishes the certificate state for `key`, optionally applying a fresh revocation veredict.
+    ///
+    /// Returns whether the cache key is still managed. `false` means the key was forgotten
+    /// so the caller must not schedule a refresh
+    async fn update_certs(&self, key: &CacheKey, certs: CertState, revoked: Option<bool>) -> bool {
+        self.registry.lock().await.publish(key, certs, revoked)
     }
 
     // Returns whether the certificate is at or after its expiry.
@@ -725,33 +975,53 @@ impl Worker {
         &self,
         key: &CacheKey,
     ) -> Option<(Arc<tls::WorkloadCertificate>, Instant)> {
-        if let Some(cert_channel) = self.certs.lock().await.get(key) {
-            match &*cert_channel.rx.borrow() {
-                CertState::Available(cert) => {
-                    let now = self
-                        .time_conv
-                        .instant_to_system_time(Instant::now().into_std());
-                    if let Some(now) = now {
-                        let cert_expiry = cert.cert.expiration().not_after;
-
-                        if now < cert_expiry {
-                            if let Some(expiry_instant) =
-                                self.time_conv.system_time_to_instant(cert_expiry)
-                            {
-                                tracing::debug!(id = %key, "existing certificate valid until {:?}", cert_expiry);
-                                return Some((cert.clone(), expiry_instant.into()));
-                            }
-                        } else {
-                            tracing::debug!(id = %key, "existing certificate expired at {:?}", cert_expiry);
-                        }
-                    }
-                }
-                _ => {
-                    tracing::debug!(id = %key, "no valid certificate available to retain");
-                }
-            }
+        let cert = {
+            let registry = self.registry.lock().await;
+            registry.available_cert(key)
+        };
+        let Some(cert) = cert else {
+            tracing::debug!(id = %key, "no valid certificate available to retain");
+            return None;
+        };
+        let now = self
+            .time_conv
+            .instant_to_system_time(Instant::now().into_std())?;
+        let cert_expiry = cert.cert.expiration().not_after;
+        if now >= cert_expiry {
+            tracing::debug!(id = %key, "existing certificate expired at {:?}", cert_expiry);
+            return None;
         }
-        None
+
+        let expiry_instant = self.time_conv.system_time_to_instant(cert_expiry)?;
+        tracing::debug!(id = %key, "existing certificate valid until {:?}", cert_expiry);
+        Some((cert, expiry_instant.into()))
+    }
+
+    fn now_unix(&self) -> UnixTime {
+        let now = self
+            .time_conv
+            .instant_to_system_time(Instant::now().into())
+            .expect("SystemTime cannot represent current time");
+
+        UnixTime::since_unix_epoch(
+            now.duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .expect("time is before Unix epoch"),
+        )
+    }
+    async fn check_all_certs_against_crl(&self, deps: &CrlSelfCheckDeps) {
+        let now = self.now_unix();
+
+        let snapshot = self.registry.lock().await.snapshot();
+        let revoked_now = snapshot
+            .iter()
+            .filter(|(_a, cert)| check_own_cert_revocation(cert, &deps.crl_manager, now))
+            .map(|(key, _b)| key.clone())
+            .collect();
+
+        self.registry
+            .lock()
+            .await
+            .apply_scan(&snapshot, &revoked_now);
     }
 }
 
@@ -899,37 +1169,11 @@ impl SecretManager {
         key: CacheKey,
         pri: Priority,
     ) -> Result<watch::Receiver<CertState>, Error> {
-        let mut certs = self.worker.certs.lock().await;
-        match certs.get(&key) {
-            // Key found in cache and is already being refreshed. Bump the priority if needed.
-            Some(st) => {
-                let rx = st.rx.clone();
-                drop(certs);
-
-                if let Some(existing_pri) = init_pri(&rx)
-                    && pri > existing_pri
-                {
-                    self.post(Request::Fetch(key, pri)).await;
-                }
-                Ok(rx)
-            }
-            // New key, start managing it and return the newly created channel.
-            None => {
-                let (tx, rx) = watch::channel(CertState::Initializing(pri));
-                certs.insert(
-                    key.clone(),
-                    CertChannel {
-                        rx: rx.clone(),
-                        tx,
-                        expiry_metric: None,
-                    },
-                );
-                drop(certs);
-                // Notify the background worker to start refreshing the certificate.
-                self.post(Request::Fetch(key, pri)).await;
-                Ok(rx)
-            }
+        let opened = self.worker.registry.lock().await.open(&key, pri);
+        if opened.request_fetch {
+            self.post(Request::Fetch(key, pri)).await;
         }
+        Ok(opened.rx)
     }
 
     async fn wait(
@@ -1026,7 +1270,7 @@ impl SecretManager {
     }
 
     async fn forget_key(&self, key: CacheKey) {
-        if self.worker.certs.lock().await.remove(&key).is_some() {
+        if self.worker.registry.lock().await.forget(&key) {
             self.post(Request::Forget(key)).await;
         }
     }
@@ -1034,11 +1278,17 @@ impl SecretManager {
     // TODO(qfel): It would be much nicer to have something like map_certs returning an iterator,
     // but due to locking that would require a self-referential type.
     pub async fn collect_certs<R>(&self, f: impl Fn(&CacheKey, &CertState) -> R) -> Vec<R> {
-        let mut ret = Vec::new();
-        for (key, chan) in self.worker.certs.lock().await.iter() {
-            ret.push(f(key, &chan.rx.borrow()));
-        }
-        ret
+        self.worker.registry.lock().await.collect(f)
+    }
+
+    /// Enable CRL self-check for all future certificate fetches and CRL reloads.
+    /// Called once during startup after CrlManager is created.
+    pub fn enable_crl_self_check(&self, crl_manager: Arc<CrlManager>) {
+        let crl_reload_rx = crl_manager.subscribe_reloads();
+        let _ = self.worker.crl_self_check.set(CrlSelfCheckDeps {
+            crl_manager,
+            crl_reload_rx,
+        });
     }
 }
 
@@ -1102,7 +1352,7 @@ pub mod mock {
 
     impl SecretManager {
         pub async fn cache_len(&self) -> usize {
-            self.worker.certs.lock().await.len()
+            self.worker.registry.lock().await.len()
         }
     }
 }
@@ -1111,11 +1361,19 @@ pub mod mock {
 mod tests {
     use std::time::{self, SystemTime, UNIX_EPOCH};
 
+    use ::time::OffsetDateTime;
     use matches::assert_matches;
+    use rcgen::{
+        CertificateParams, CertificateRevocationListParams, DistinguishedName, DnType, Issuer,
+        KeyIdMethod, KeyPair, KeyUsagePurpose, RevocationReason, RevokedCertParams, SerialNumber,
+    };
+    use tempfile::NamedTempFile;
 
     use crate::identity::caclient::mock::CaClient as MockCaClient;
     use crate::identity::{self, *};
     use crate::strng;
+    use crate::test_helpers::helpers::{crl_file_with, test_proxy_metrics};
+    use crate::tls::mock::TEST_ROOT_KEY;
 
     use super::{mock, *};
 
@@ -1221,6 +1479,8 @@ mod tests {
     const MILLISEC: Duration = Duration::from_millis(1);
     const SEC: Duration = Duration::from_secs(1);
     const CERT_HALFLIFE: Duration = Duration::from_secs(50);
+    // Serial that no real certificate can have.
+    const REVOKED_SERIAL: &[u8; 20] = &[0u8; 20];
 
     // Represents common test case setup.
     struct Test {
@@ -1242,6 +1502,89 @@ mod tests {
         async fn tear_down(self) {
             self.into_worker().await.unwrap();
         }
+    }
+
+    // Keeps the CRL temp file alive and exposes the manager to trigger further reloads
+    struct CrlSelfCheckEnv {
+        metrics: Arc<IdentityMetrics>,
+        crl_manager: Arc<CrlManager>,
+        crl_file: NamedTempFile,
+    }
+
+    /// PEM CRL signed by TEST_ROOT revoking multiple serials
+    fn crl_pem_revoking_many(revoked_serials: &[&[u8]]) -> String {
+        let ca_kp = KeyPair::from_pem(str::from_utf8(TEST_ROOT_KEY).unwrap()).unwrap();
+        let mut ca_params = CertificateParams::default();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::OrganizationName, "cluster.local");
+        ca_params.distinguished_name = dn;
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+
+        let now = OffsetDateTime::now_utc();
+        let revoked_certs = revoked_serials
+            .iter()
+            .map(|s| RevokedCertParams {
+                serial_number: SerialNumber::from_slice(s),
+                revocation_time: now,
+                reason_code: Some(RevocationReason::KeyCompromise),
+                invalidity_date: None,
+            })
+            .collect();
+
+        let params = CertificateRevocationListParams {
+            this_update: now,
+            next_update: now + ::time::Duration::days(30),
+            crl_number: SerialNumber::from(1u64),
+            issuing_distribution_point: None,
+            revoked_certs,
+            key_identifier_method: KeyIdMethod::Sha256,
+        };
+
+        params
+            .signed_by(&Issuer::from_params(&ca_params, &ca_kp))
+            .unwrap()
+            .pem()
+            .unwrap()
+    }
+
+    async fn wait_for_gauge(metrics: &Arc<IdentityMetrics>, expected: i64) {
+        for _ in 0..100 {
+            if metrics.managed_certificates_revoked.get() == expected {
+                return;
+            }
+            tokio::time::sleep(MILLISEC).await;
+        }
+
+        assert_eq!(
+            metrics.managed_certificates_revoked.get(),
+            expected,
+            "gauge did not converge to {expected} in time"
+        );
+    }
+
+    async fn setup_revoked_cert(sm: &SecretManager, id: &Identity) -> (CrlSelfCheckEnv, Vec<u8>) {
+        let cert = sm.fetch_certificate(id).await.unwrap();
+        let serial = cert.cert.serial_bytes().to_vec();
+
+        let crl_file = crl_file_with(&tls::mock::crl_pem_revoking_cert(&serial));
+        let crl_metrics = test_proxy_metrics();
+        let crl_manager =
+            Arc::new(CrlManager::new(crl_file.path().to_path_buf(), crl_metrics).unwrap());
+
+        sm.enable_crl_self_check(crl_manager.clone());
+        // let the worker consume the Notify
+        tokio::time::sleep(NANOSEC).await;
+        // Trigger reload
+        crl_manager.load_crl().unwrap();
+        let metrics = sm.worker.metrics.clone();
+        (
+            CrlSelfCheckEnv {
+                metrics,
+                crl_manager,
+                crl_file,
+            },
+            serial,
+        )
     }
 
     fn setup(concurrency: u16) -> Test {
@@ -1603,17 +1946,16 @@ mod tests {
         test.secret_manager.forget_certificate(&id).await;
         assert_matches!(fetch.await.unwrap(), Err(Error::Forgotten));
 
-        // fetch_certificate adds the key to the map before it sends the Fetch request. Add only
-        // the key here, so that the client fetch ends before the request reaches the worker.
-        let (tx, rx) = watch::channel(CertState::Initializing(Priority::Background));
-        test.secret_manager.worker.certs.lock().await.insert(
-            key.clone(),
-            CertChannel {
-                rx,
-                tx,
-                expiry_metric: None,
-            },
-        );
+        // fetch_certificate adds the key to the map before it sends the Fetch request.
+        // Add only the key here, so that the client fetch ends before the request reaches the worker.
+        // `open` creates the same `Initializing` channel the fetch path would, without posting
+        // the Fetch request to the worker( the caller decides based on `request_fetch`)
+        test.secret_manager
+            .worker
+            .registry
+            .lock()
+            .await
+            .open(&key, Priority::Background);
 
         // The client fetch ends at 1s. The key is managed again, so the client keeps its state.
         tokio::time::sleep_until(start + 2 * SEC).await;
@@ -2534,5 +2876,735 @@ mod tests {
         );
 
         test.tear_down().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_crl_self_check_reload_detects_revoked() {
+        let test = setup(2);
+        let (env, _serial) = setup_revoked_cert(&test.secret_manager, &identity("a")).await;
+
+        wait_for_gauge(&env.metrics, 1).await;
+        assert_eq!(env.metrics.managed_certificate_revocation_episodes.get(), 1);
+
+        test.tear_down().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_crl_self_check_multiple_certs_single_episode() {
+        let test = setup(2);
+
+        let cert_a = test
+            .secret_manager
+            .fetch_certificate(&identity("a"))
+            .await
+            .unwrap();
+        let serial_a = cert_a.cert.serial_bytes();
+
+        let cert_b = test
+            .secret_manager
+            .fetch_certificate(&identity("b"))
+            .await
+            .unwrap();
+        let serial_b = cert_b.cert.serial_bytes();
+
+        let crl_file = crl_file_with(&crl_pem_revoking_many(&[&serial_a, &serial_b]));
+        let crl_metrics = test_proxy_metrics();
+        let crl_manager =
+            Arc::new(CrlManager::new(crl_file.path().to_path_buf(), crl_metrics).unwrap());
+
+        test.secret_manager
+            .enable_crl_self_check(crl_manager.clone());
+        tokio::time::sleep(NANOSEC).await;
+        crl_manager.load_crl().unwrap();
+
+        let metrics = test.secret_manager.worker.metrics.clone();
+        wait_for_gauge(&metrics, 2).await;
+        assert_eq!(metrics.managed_certificate_revocation_episodes.get(), 1);
+
+        test.tear_down().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_crl_self_check_forget_clears_gauge() {
+        let test = setup(2);
+        let id = identity("a");
+        let (env, _serial) = setup_revoked_cert(&test.secret_manager, &id).await;
+
+        wait_for_gauge(&env.metrics, 1).await;
+        assert_eq!(env.metrics.managed_certificate_revocation_episodes.get(), 1);
+
+        test.secret_manager.forget_certificate(&id).await;
+
+        assert_eq!(env.metrics.managed_certificates_revoked.get(), 0);
+        assert_eq!(env.metrics.managed_certificate_revocation_episodes.get(), 1);
+
+        test.tear_down().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_crl_self_check_renewal_clears_drift() {
+        let test = setup(2);
+        let start = Instant::now();
+        let id = identity("a");
+
+        let (env, old_serial) = setup_revoked_cert(&test.secret_manager, &id).await;
+        wait_for_gauge(&env.metrics, 1).await;
+
+        // Renewal timeline in virtual time:
+        //   +SEC            initial fetch completes, cert minted (not_before)
+        //   +CERT_HALFLIFE  worker triggers the renewal (half of the 100s lifetime)
+        //   +SEC            the renewal fetch completes, fresh cert replaces the revoked one
+        // The extra MILLISEC gives margin so we wake strictly past the deadline.
+        tokio::time::sleep_until(start + SEC + CERT_HALFLIFE + SEC + MILLISEC).await;
+        wait_for_gauge(&env.metrics, 0).await;
+        assert_eq!(env.metrics.managed_certificate_revocation_episodes.get(), 1);
+
+        let fetches = test.caclient.fetches().await;
+        let refreshes = fetches.iter().filter(|k| *k.identity() == id).count();
+
+        assert!(refreshes >= 2, "expected at least one renewal fetch");
+        let renewed = test.secret_manager.fetch_certificate(&id).await.unwrap();
+        assert_ne!(renewed.cert.serial_bytes(), old_serial.as_slice());
+
+        test.tear_down().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_crl_self_check_failed_refresh_keeps_gauge() {
+        let mut test = setup(2);
+        let start = Instant::now();
+        let id = identity("a");
+
+        let (env, _serial) = setup_revoked_cert(&test.secret_manager, &id).await;
+        wait_for_gauge(&env.metrics, 1).await;
+        assert_eq!(env.metrics.managed_certificate_revocation_episodes.get(), 1);
+
+        // Every cert fetch fails
+        test.caclient.set_error(true).await;
+
+        // Advance to renewal deadline. Fetch fails and worker retains certificate
+        // which is already revoked.
+        tokio::time::sleep_until(start + SEC + CERT_HALFLIFE + SEC + MILLISEC).await;
+
+        // retained cert is revoked => gauge must NOT drop
+        assert_eq!(env.metrics.managed_certificates_revoked.get(), 1);
+        assert_eq!(env.metrics.managed_certificate_revocation_episodes.get(), 1);
+
+        test.tear_down().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_crl_self_check_second_episode() {
+        let test = setup(2);
+        let start = Instant::now();
+        let id = identity("a");
+        let (env, _old_serial) = setup_revoked_cert(&test.secret_manager, &id).await;
+
+        // Recover via renewal
+        // Renewal timeline in virtual time:
+        //   +SEC            initial fetch completes, cert minted (not_before)
+        //   +CERT_HALFLIFE  worker triggers the renewal (half of the 100s lifetime)
+        //   +SEC            the renewal fetch completes, fresh cert replaces the revoked one
+        // The extra MILLISEC gives margin so we wake strictly past the deadline.
+        tokio::time::sleep_until(start + SEC + CERT_HALFLIFE + SEC + MILLISEC).await;
+        wait_for_gauge(&env.metrics, 0).await;
+        assert_eq!(env.metrics.managed_certificate_revocation_episodes.get(), 1);
+
+        // Revoke the renewed cert's serial => new episode starts
+        let renewed = test.secret_manager.fetch_certificate(&id).await.unwrap();
+        let renewed_serial = renewed.cert.serial_bytes();
+        std::fs::write(
+            env.crl_file.path(),
+            tls::mock::crl_pem_revoking_cert(&renewed_serial),
+        )
+        .unwrap();
+        env.crl_manager.load_crl().unwrap();
+
+        wait_for_gauge(&env.metrics, 1).await;
+        assert_eq!(env.metrics.managed_certificate_revocation_episodes.get(), 2);
+
+        test.tear_down().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_crl_self_check_reload_recomputes() {
+        let test = setup(2);
+        let id = identity("a");
+        let (env, serial) = setup_revoked_cert(&test.secret_manager, &id).await;
+
+        // Sanity: ensure the generated serial is not the one we are going to revoke
+        assert_ne!(serial.as_slice(), REVOKED_SERIAL);
+
+        // Replace CRL file with one that revokes nothing =>
+        // next reload fully recompute the set
+        std::fs::write(
+            env.crl_file.path(),
+            tls::mock::crl_pem_revoking_cert(REVOKED_SERIAL),
+        )
+        .unwrap();
+
+        env.crl_manager.load_crl().unwrap();
+
+        wait_for_gauge(&env.metrics, 0).await;
+        assert_eq!(env.metrics.managed_certificate_revocation_episodes.get(), 1);
+
+        test.tear_down().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_crl_self_check_no_false_positive() {
+        let test = setup(2);
+        let id = identity("a");
+
+        // cache now have a real
+        let cert = test.secret_manager.fetch_certificate(&id).await.unwrap();
+        // sanity check
+        assert_ne!(cert.cert.serial_bytes(), REVOKED_SERIAL);
+
+        // CRL revoking a serial that cannot match
+        let crl_file = crl_file_with(&tls::mock::crl_pem_revoking_cert(REVOKED_SERIAL));
+        let crl_metrics = test_proxy_metrics();
+        let crl_manager =
+            Arc::new(CrlManager::new(crl_file.path().to_path_buf(), crl_metrics).unwrap());
+
+        test.secret_manager
+            .enable_crl_self_check(crl_manager.clone());
+        // let the worker time to handle the notify
+        tokio::time::sleep(NANOSEC).await;
+        crl_manager.load_crl().unwrap();
+
+        let metrics = test.secret_manager.worker.metrics.clone();
+        wait_for_gauge(&metrics, 0).await;
+        assert_eq!(metrics.managed_certificate_revocation_episodes.get(), 0);
+
+        test.tear_down().await;
+    }
+
+    fn test_cert(name: &str) -> Arc<tls::WorkloadCertificate> {
+        Arc::new(tls::mock::generate_test_certs(
+            &identity(name).into(),
+            Duration::ZERO,
+            Duration::from_secs(3600),
+        ))
+    }
+
+    fn registry() -> CertificateRegistry {
+        CertificateRegistry::new(Arc::new(IdentityMetrics::default()))
+    }
+
+    #[test]
+    fn test_registry_open_request_fetch_for_new_and_higher_priority_keys() {
+        let mut registry = registry();
+        let key = CacheKey::Identity(identity("a"));
+
+        assert!(
+            registry.open(&key, Priority::Background).request_fetch,
+            "a new key must request a fetch"
+        );
+        assert!(
+            !registry.open(&key, Priority::Background).request_fetch,
+            "the same priority must not request another fetch"
+        );
+        assert!(
+            registry.open(&key, Priority::RealTime).request_fetch,
+            "a higher priority must request a fetch"
+        );
+        assert!(
+            !registry.open(&key, Priority::Background).request_fetch,
+            "a lower priority must not request a fetch"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "a revoked veredict must publish an available certificate")]
+    fn test_registry_publish_reject_revoked_veredict_without_available_certificate() {
+        let mut registry = registry();
+        let key = CacheKey::Identity(identity("a"));
+
+        registry.open(&key, Priority::RealTime);
+        registry.publish(&key, CertState::Unavailable(Error::Forgotten), Some(true));
+    }
+
+    #[test]
+    fn test_registry_publish_on_forgotten_key_is_a_no_op() {
+        let mut registry = registry();
+        let key = CacheKey::Identity(identity("a"));
+        let cert = test_cert("a");
+
+        assert!(
+            !registry.publish(&key, CertState::Available(cert), Some(true)),
+            "publishing to a forgotten key must be rejected"
+        );
+        assert!(
+            !registry.has_key(&key),
+            "the forgotten key must stay absent"
+        );
+        assert!(
+            registry.revoked.is_empty(),
+            "a forgotten key must not be revoked"
+        );
+        assert_eq!(
+            registry.metrics.managed_certificates_revoked.get(),
+            0,
+            "the gauge must stay at zero"
+        );
+    }
+
+    #[test]
+    fn test_registry_publish_applies_veredict_and_keeps_gauge_in_sync() {
+        const ID_NAME: &str = "a";
+        let mut registry = registry();
+        let key = CacheKey::Identity(identity(ID_NAME));
+
+        registry.open(&key, Priority::RealTime);
+
+        assert!(
+            registry.publish(&key, CertState::Available(test_cert(ID_NAME)), Some(true)),
+            "publishing a managed key must succeed"
+        );
+
+        assert!(
+            registry.revoked.contains(&key),
+            "the key must be marked revoked"
+        );
+        assert_eq!(
+            registry.metrics.managed_certificates_revoked.get(),
+            1,
+            "the gauge must match the revoked set"
+        );
+        assert_eq!(
+            registry
+                .metrics
+                .managed_certificate_revocation_episodes
+                .get(),
+            1,
+            "the first revocation is one episode"
+        );
+
+        // Some(false) should remove the key and resets the gauge.
+        assert!(registry.publish(&key, CertState::Available(test_cert(ID_NAME)), Some(false)));
+        assert!(
+            registry.revoked.is_empty(),
+            "the key must no longer be revoked"
+        );
+        assert_eq!(
+            registry.metrics.managed_certificates_revoked.get(),
+            0,
+            "the gauge must follow the revoked set"
+        );
+
+        // A fresh revocation starts a second episode
+        assert!(registry.publish(&key, CertState::Available(test_cert(ID_NAME)), Some(true)));
+        assert_eq!(
+            registry
+                .metrics
+                .managed_certificate_revocation_episodes
+                .get(),
+            2,
+            "a zero to non-zero transition starts a new episode"
+        );
+
+        //None keeps the previous verdict.
+        assert!(registry.publish(&key, CertState::Available(test_cert(ID_NAME)), None));
+        assert!(
+            registry.revoked.contains(&key),
+            "a missing verdict must not clear the revocation state"
+        );
+        assert_eq!(
+            registry.metrics.managed_certificates_revoked.get(),
+            1,
+            "the gauge must keep the previous verdict"
+        );
+    }
+
+    #[test]
+    fn test_registry_forget_removes_certificate_and_revocation_together() {
+        const ID_NAME: &str = "a";
+        let mut registry = registry();
+        let key = CacheKey::Identity(identity(ID_NAME));
+        let cert = test_cert(ID_NAME);
+
+        registry.open(&key, Priority::RealTime);
+        registry.publish(&key, CertState::Available(cert), Some(true));
+
+        assert!(
+            registry.forget(&key),
+            "the first forget must report a managed key"
+        );
+        assert!(
+            !registry.forget(&key),
+            "a second forget must report key as absent"
+        );
+        assert!(!registry.has_key(&key), "the key must be absent");
+        assert!(registry.revoked.is_empty(), "revocation state must be gone");
+        assert_eq!(
+            registry.metrics.managed_certificates_revoked.get(),
+            0,
+            "the gauge must follow revoked set"
+        );
+    }
+
+    #[test]
+    fn test_registry_forget_of_unrevoked_key_keeps_revocation_metrics() {
+        const REVOKED_KEY_NAME: &str = "a";
+        const CLEAN_KEY_NAME: &str = "b";
+        let mut registry = registry();
+        let revoked_key = CacheKey::Identity(identity(REVOKED_KEY_NAME));
+        let clean_key = CacheKey::Identity(identity(CLEAN_KEY_NAME));
+
+        registry.open(&revoked_key, Priority::RealTime);
+        registry.open(&clean_key, Priority::RealTime);
+
+        registry.publish(
+            &revoked_key,
+            CertState::Available(test_cert(REVOKED_KEY_NAME)),
+            Some(true),
+        );
+        registry.publish(
+            &clean_key,
+            CertState::Available(test_cert(CLEAN_KEY_NAME)),
+            Some(false),
+        );
+
+        assert!(registry.forget(&clean_key), "the clean key must be managed");
+        assert!(
+            registry.has_key(&revoked_key),
+            "the revoked key must survive"
+        );
+        assert!(
+            registry.revoked.contains(&revoked_key),
+            "the unrelated revocation must survive"
+        );
+
+        // `forget` syncs the metrics unconditionally; forgetting a key that was never revoked
+        // must not alter the gauge or start a new episode.
+        assert_eq!(
+            registry.metrics.managed_certificates_revoked.get(),
+            1,
+            "the gauge must keep counting the revoked key"
+        );
+        assert_eq!(
+            registry
+                .metrics
+                .managed_certificate_revocation_episodes
+                .get(),
+            1,
+            "forgetting a clean key must not start a new episode"
+        );
+    }
+
+    #[test]
+    fn test_registry_apply_scan_skips_replaced_certificate() {
+        const ID_NAME: &str = "a";
+
+        let mut registry = registry();
+        let key = CacheKey::Identity(identity(ID_NAME));
+        let scanned = test_cert(ID_NAME);
+
+        registry.open(&key, Priority::RealTime);
+        registry.publish(&key, CertState::Available(scanned.clone()), Some(false));
+
+        // the certificate is renewed after the snapshot
+        let renewed = test_cert(ID_NAME);
+        registry.publish(&key, CertState::Available(renewed), Some(false));
+
+        let revoked_now = [key.clone()].into_iter().collect::<HashSet<_>>();
+        registry.apply_scan(&[(key.clone(), scanned)], &revoked_now);
+
+        assert!(
+            registry.revoked.is_empty(),
+            "stale verdict must be discarded"
+        );
+        assert_eq!(
+            registry.metrics.managed_certificates_revoked.get(),
+            0,
+            "the gauge must follow revoked set"
+        );
+    }
+
+    #[test]
+    fn test_registry_apply_scan_skips_forgotten_key() {
+        const ID_NAME: &str = "a";
+
+        let mut registry = registry();
+        let key = CacheKey::Identity(identity(ID_NAME));
+        let cert = test_cert(ID_NAME);
+
+        registry.open(&key, Priority::RealTime);
+        registry.publish(&key, CertState::Available(cert.clone()), Some(false));
+        registry.forget(&key);
+
+        let revoked_now = [key.clone()].into_iter().collect::<HashSet<_>>();
+        registry.apply_scan(&[(key.clone(), cert)], &revoked_now);
+
+        assert!(
+            !registry.has_key(&key),
+            "the forgotten key must stay absent"
+        );
+        assert!(
+            registry.revoked.is_empty(),
+            "a forgotten key must not be resurrected"
+        );
+        assert_eq!(
+            registry.metrics.managed_certificates_revoked.get(),
+            0,
+            "the gauge must stay at zero"
+        );
+    }
+
+    #[test]
+    fn test_registry_apply_scan_preserves_unrelated_entries() {
+        const SCANNED_ID_NAME: &str = "a";
+        const UNRELATED_ID_NAME: &str = "b";
+
+        let mut registry = registry();
+        let scanned_key = CacheKey::Identity(identity(SCANNED_ID_NAME));
+        let unrelated_key = CacheKey::Identity(identity(UNRELATED_ID_NAME));
+        let scanned_cert = test_cert(SCANNED_ID_NAME);
+        let unrelated_cert = test_cert(UNRELATED_ID_NAME);
+
+        registry.open(&scanned_key, Priority::RealTime);
+        registry.open(&unrelated_key, Priority::RealTime);
+        registry.publish(
+            &scanned_key,
+            CertState::Available(scanned_cert.clone()),
+            Some(false),
+        );
+        registry.publish(
+            &unrelated_key,
+            CertState::Available(unrelated_cert),
+            Some(true),
+        );
+
+        let revoked_now = [scanned_key.clone()].into_iter().collect::<HashSet<_>>();
+        registry.apply_scan(&[(scanned_key.clone(), scanned_cert)], &revoked_now);
+
+        assert!(
+            registry.revoked.contains(&scanned_key),
+            "the scanned key must be revoked"
+        );
+        assert!(
+            registry.revoked.contains(&unrelated_key),
+            "the scanned key must be revoked"
+        );
+
+        // the batch sync must count the delta: `scanned_key` is newly revoked on top of `unrelated_key`
+        // so gauge should go from 1 -> 2 without any new episode
+        assert_eq!(
+            registry.metrics.managed_certificates_revoked.get(),
+            2,
+            "the gauge must count both revoked keys"
+        );
+        assert_eq!(
+            registry
+                .metrics
+                .managed_certificate_revocation_episodes
+                .get(),
+            1,
+            "revoking a second key must not start a new episode"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_registry_invariant_holds_under_concurrent_operations() {
+        const ID_NAME: &str = "a";
+        let shared = Arc::new(Mutex::new(CertificateRegistry::new(Arc::new(
+            IdentityMetrics::default(),
+        ))));
+
+        let mut tasks = Vec::new();
+        for idx in 0..8u8 {
+            let shared = shared.clone();
+            tasks.push(tokio::spawn(async move {
+                let key = CacheKey::Identity(identity_n(ID_NAME, idx));
+                for _ in 0..50 {
+                    shared.lock().await.open(&key, Priority::RealTime);
+                    shared.lock().await.publish(
+                        &key,
+                        CertState::Available(test_cert(ID_NAME)),
+                        Some(true),
+                    );
+                    let registry = shared.lock().await;
+                    assert!(
+                        registry
+                            .revoked
+                            .iter()
+                            .all(|k| registry.certs.contains_key(k)),
+                        "every revoked key must have a certificate"
+                    );
+                    assert!(
+                        registry.revoked.iter().all(|k| {
+                            matches!(&*registry.certs[k].rx.borrow(), CertState::Available(_))
+                        }),
+                        "every revoked key must have an available certificate"
+                    );
+                }
+                shared.lock().await.forget(&key);
+                let registry = shared.lock().await;
+                assert!(
+                    registry
+                        .revoked
+                        .iter()
+                        .all(|k| registry.certs.contains_key(k)),
+                    "every revoked key should have a certificate even after forget"
+                );
+            }));
+        }
+
+        let scanner = {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                for _ in 0..50 {
+                    let snap = shared.lock().await.snapshot();
+                    let revoked_now = HashSet::new();
+                    let mut registry = shared.lock().await;
+                    registry.apply_scan(&snap, &revoked_now);
+                    assert!(
+                        registry
+                            .revoked
+                            .iter()
+                            .all(|k| registry.certs.contains_key(k)),
+                        "every revoked key must have a certificate even after apply_scan"
+                    );
+                }
+            })
+        };
+
+        for task in tasks {
+            task.await.unwrap();
+        }
+        scanner.await.unwrap();
+
+        let registry = shared.lock().await;
+        assert_eq!(
+            registry.len(),
+            0,
+            "all keys must be forgotten at this point"
+        );
+        assert!(registry.revoked.is_empty(), "no key must stay revoked");
+        assert_eq!(
+            registry.metrics.managed_certificates_revoked.get(),
+            0,
+            "the gauge must return to zero"
+        );
+    }
+
+    fn bench_id_name(i: usize) -> String {
+        format!("k{i}")
+    }
+    fn bench_key(i: usize) -> CacheKey {
+        CacheKey::Identity(Identity::Spiffe {
+            trust_domain: "test".into(),
+            namespace: "test".into(),
+            service_account: bench_id_name(i).into(),
+        })
+    }
+
+    async fn bench_open_under_contention(n: usize, with_scan: bool) -> (Vec<u64>, Vec<u64>) {
+        let shared = Arc::new(Mutex::new(CertificateRegistry::new(Arc::new(
+            IdentityMetrics::default(),
+        ))));
+
+        // Seed n keys, each with an available certificate.
+        {
+            let mut registry = shared.lock().await;
+            for idx in 0..n {
+                let key = bench_key(idx);
+                registry.open(&key, Priority::Background);
+                registry.publish(
+                    &key,
+                    CertState::Available(test_cert(&bench_id_name(idx))),
+                    Some(false),
+                );
+            }
+        }
+        let scans = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let scanner = if with_scan {
+            let shared = shared.clone();
+            let scans = scans.clone();
+            Some(tokio::spawn(async move {
+                // Worst case: a scanner that never idles, like a CRL reload storm
+                loop {
+                    let t0 = std::time::Instant::now();
+                    let snap = shared.lock().await.snapshot();
+                    let revoked_now = HashSet::new();
+                    shared.lock().await.apply_scan(&snap, &revoked_now);
+                    scans.lock().unwrap().push(t0.elapsed().as_micros() as u64);
+                }
+            }))
+        } else {
+            None
+        };
+
+        const OPENERS: usize = 4;
+        const OPS_PER_OPENER: usize = 1000;
+
+        let mut openers = Vec::new();
+        for t in 0..OPENERS {
+            let shared = shared.clone();
+            openers.push(tokio::spawn(async move {
+                let mut latencies = Vec::with_capacity(OPS_PER_OPENER);
+                for idx in 0..OPS_PER_OPENER {
+                    let key = bench_key((t * 131 + idx * 7) % n);
+                    let t0 = std::time::Instant::now();
+                    shared.lock().await.open(&key, Priority::RealTime);
+                    latencies.push(t0.elapsed().as_micros() as u64);
+                }
+                latencies
+            }));
+        }
+        let mut opens = Vec::new();
+        for opener in openers {
+            opens.extend(opener.await.unwrap());
+        }
+
+        if let Some(scanner) = scanner {
+            scanner.abort();
+        }
+
+        let scan_durations = std::mem::take(&mut *scans.lock().unwrap());
+        (opens, scan_durations)
+    }
+
+    fn bench_pct(sorted: &[u64], q: f64) -> u64 {
+        sorted[((sorted.len() - 1) as f64 * q) as usize]
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "manual benchmark"]
+    async fn bench_registry_open_contention() {
+        for &n in &[10usize, 100, 1000] {
+            let (base_opens, _a) = bench_open_under_contention(n, false).await;
+            let (scan_opens, scans) = bench_open_under_contention(n, true).await;
+
+            let report = |label: &str, v: &[u64]| {
+                let mut s = v.to_vec();
+                s.sort_unstable();
+                println!(
+                    "    {label} n={n} samples={} p50={}us p90={}us p99={}us max={}us",
+                    s.len(),
+                    bench_pct(&s, 0.50),
+                    bench_pct(&s, 0.90),
+                    bench_pct(&s, 0.99),
+                    s[s.len() - 1]
+                );
+            };
+
+            println!("baseline(no scan):");
+            report("open", &base_opens);
+            println!("with concurret apply_scan");
+            report("open", &scan_opens);
+            if !scans.is_empty() {
+                let mut s = scans.clone();
+                s.sort_unstable();
+                println!(
+                    "    scan  n={n} iterations={} avg={:.1}us p50={}us max={}us",
+                    s.len(),
+                    scans.iter().sum::<u64>() as f64 / s.len() as f64,
+                    bench_pct(&s, 0.50),
+                    s[s.len() - 1]
+                )
+            }
+        }
     }
 }
