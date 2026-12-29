@@ -130,7 +130,16 @@ impl InboundPassthrough {
         enable_orig_src: bool,
     ) {
         let start = Instant::now();
-        let dest_addr = socket::orig_dst_addr_or_default(&inbound_stream);
+        let dest_addr = match socket::orig_dst_addr_or_default(&inbound_stream) {
+            Ok(addr) => addr,
+            Err(e) => {
+                debug!(
+                    "failed to get destination address, dropping connection: {}",
+                    e
+                );
+                return;
+            }
+        };
         // Check if it is an illegal call to ourself, which could trampoline to illegal addresses or
         // lead to infinite loops
         let illegal_call = pi.cfg.illegal_ports.contains(&dest_addr.port());

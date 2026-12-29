@@ -49,11 +49,12 @@ pub fn to_canonical(addr: SocketAddr) -> SocketAddr {
     SocketAddr::from((ip, addr.port()))
 }
 
-pub fn orig_dst_addr_or_default(stream: &tokio::net::TcpStream) -> SocketAddr {
-    to_canonical(match orig_dst_addr(stream) {
+pub fn orig_dst_addr_or_default(stream: &tokio::net::TcpStream) -> io::Result<SocketAddr> {
+    let addr = match orig_dst_addr(stream) {
         Ok(addr) => addr,
-        _ => stream.local_addr().expect("must get local address"),
-    })
+        Err(_) => stream.local_addr()?,
+    };
+    Ok(to_canonical(addr))
 }
 
 #[cfg(target_os = "linux")]
