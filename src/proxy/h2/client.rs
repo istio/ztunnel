@@ -16,6 +16,7 @@ use crate::baggage::{Baggage, parse_baggage_header};
 use crate::config;
 use crate::identity::Identity;
 use crate::proxy::h2::{Teardown, TeardownCause};
+use crate::proxy::metrics::TlsGroup;
 use crate::proxy::{BAGGAGE_HEADER, Error};
 use crate::tls::revocation::{self, RevocationHandle};
 use bytes::{Buf, Bytes};
@@ -43,6 +44,8 @@ pub struct H2ConnectClient {
     wl_key: WorkloadKey,
     /// Set by the connection driver before it tears the connection down, for its streams to report.
     teardown: TeardownCause,
+    /// TLS key-exchange group negotiated for this HBONE connection; shared by all its streams.
+    pub tls_group: TlsGroup,
 }
 
 #[derive(PartialEq, Eq, Hash, Clone, Debug)]
@@ -198,6 +201,7 @@ pub async fn spawn_connection(
         max_allowed_streams,
         wl_key,
         teardown,
+        tls_group: Default::default(),
     };
     Ok(c)
 }

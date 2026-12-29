@@ -28,7 +28,7 @@ use crate::identity::Identity;
 use crate::strng::Strng;
 
 use crate::proxy::connection_manager::OutboundConnectionGuard;
-use crate::proxy::metrics::Reporter;
+use crate::proxy::metrics::{Reporter, TlsGroup};
 use crate::proxy::{
     BAGGAGE_HEADER, Error, HboneAddress, ProxyInputs, TRACEPARENT_HEADER, TraceParent,
     X_FORWARDED_NETWORK_HEADER, util,
@@ -264,7 +264,7 @@ impl OutboundConnection {
 
             let metrics = self.pi.metrics.clone();
             let hbone_target = req.hbone_target_destination.clone();
-            let connection_result_builder = Box::new(
+            let mut connection_result_builder = Box::new(
                 ConnectionResultBuilder::new(
                     source_addr,
                     req.actual_destination,
@@ -279,13 +279,23 @@ impl OutboundConnection {
             debug_assert!(retries <= max_retries);
             let connect_timeout = Some(Self::adjust_timeout(deadline, max_retries - retries));
 
+            // set once the HBONE TLS handshake is done, so failures after it still report it
+            let mut tls_group = TlsGroup::default();
+            let mut outer_tls_group = TlsGroup::default();
             let connected = match req.protocol {
                 OutboundProtocol::DOUBLEHBONE => {
                     // We box this since its not a common path and it would make the future really big.
-                    Box::pin(self.connect_hbone_double(source_addr, &req, connect_timeout)).await
+                    Box::pin(self.connect_hbone_double(
+                        source_addr,
+                        &req,
+                        connect_timeout,
+                        &mut tls_group,
+                        &mut outer_tls_group,
+                    ))
+                    .await
                 }
                 OutboundProtocol::HBONE => self
-                    .connect_hbone(source_addr, &req, connect_timeout)
+                    .connect_hbone(source_addr, &req, connect_timeout, &mut tls_group)
                     .await
                     .map(|upstream| (upstream, None)),
                 OutboundProtocol::TCP => self
@@ -293,6 +303,9 @@ impl OutboundConnection {
                     .await
                     .map(|upstream| (upstream, None)),
             };
+            *connection_result_builder = connection_result_builder
+                .with_tls_group(tls_group)
+                .with_outer_tls_group(outer_tls_group);
 
             match connected {
                 Ok((connected, derived_workload)) => {
@@ -371,6 +384,8 @@ impl OutboundConnection {
         remote_addr: SocketAddr,
         req: &Request,
         connect_timeout: Option<Duration>,
+        tls_group: &mut TlsGroup,
+        outer_tls_group: &mut TlsGroup,
     ) -> Result<(ConnectedUpstream, Option<DerivedWorkload>), Error> {
         let cert = self
             .pi
@@ -379,7 +394,9 @@ impl OutboundConnection {
             .await?;
         let deadline = connect_timeout.map(|timeout| tokio::time::Instant::now() + timeout);
         // Both HBONE legs share the attempt deadline.
-        let (upgraded, _) = Box::pin(self.send_hbone_request(remote_addr, req, deadline)).await?;
+        // tls_group is the inner (end-to-end) hbone, outer_tls_group is the hbone to the east-west gateway
+        let (upgraded, _) =
+            Box::pin(self.send_hbone_request(remote_addr, req, deadline, outer_tls_group)).await?;
         // The inner tunnel's streams also report the outer tunnel's teardown, which otherwise
         // only reaches them as an opaque error from the inner TLS stream.
         let teardown = TeardownCause::nested(upgraded.teardown_cause());
@@ -418,6 +435,7 @@ impl OutboundConnection {
             let x509_cert = tls::certificate_from_connection(ssl);
             tls::identity(&x509_cert)
         };
+        *tls_group = TlsGroup::from_conn(ssl);
 
         // Spawn inner CONNECT tunnel
         let (drain_tx, drain_rx) = tokio::sync::watch::channel(false);
@@ -477,9 +495,11 @@ impl OutboundConnection {
         remote_addr: SocketAddr,
         req: &Request,
         connect_timeout: Option<Duration>,
+        tls_group: &mut TlsGroup,
     ) -> Result<ConnectedUpstream, Error> {
         let deadline = self.deadline_after_cert_fetch(connect_timeout).await?;
-        let (stream, _) = Box::pin(self.send_hbone_request(remote_addr, req, deadline)).await?;
+        let (stream, _) =
+            Box::pin(self.send_hbone_request(remote_addr, req, deadline, tls_group)).await?;
         Ok(ConnectedUpstream::Hbone {
             stream,
             inner_drain: None,
@@ -567,12 +587,13 @@ impl OutboundConnection {
             .expect("builder with known status code should not fail")
     }
 
-    /// returns upgraded stream and peer's baggage
+    /// returns upgraded stream and peer's baggage; sets `tls_group` once TLS is done
     async fn send_hbone_request(
         &mut self,
         remote_addr: SocketAddr,
         req: &Request,
         deadline: Option<tokio::time::Instant>,
+        tls_group: &mut TlsGroup,
     ) -> Result<(H2Stream, Option<Baggage>), Error> {
         // This is the single cluster/single-HBONE codepath (and also the outer tunnel
         // for double HBONE). We don't need the x-istio-origin-network header here because:
@@ -586,9 +607,12 @@ impl OutboundConnection {
             src: remote_addr.ip(),
             dst: req.actual_destination,
         });
-        Box::pin(self.pool.send_request_pooled(&pool_key, request, deadline))
-            .instrument(trace_span!("outbound connect"))
-            .await
+        Box::pin(
+            self.pool
+                .send_request_pooled(&pool_key, request, deadline, tls_group),
+        )
+        .instrument(trace_span!("outbound connect"))
+        .await
     }
 
     async fn connect_tcp(
@@ -2590,6 +2614,16 @@ mod tests {
         assert_eq!(total("istio_tcp_connections_closed_total"), 1);
         assert_eq!(total("istio_tcp_connections_failed_total"), 0);
         assert_eq!(total("istio_tcp_connection_retries_total"), 1);
+
+        // the retry sample carries the HBONE TLS group, same as the final result
+        let group = |name: &str| {
+            let samples = metrics.query(name, &Default::default()).unwrap_or_default();
+            assert_eq!(samples.len(), 1, "{name}: {}", metrics.dump());
+            samples[0].labels["connection_tls_group"].to_string()
+        };
+        let retry_group = group("istio_tcp_connection_retries_total");
+        assert_ne!(retry_group, "unknown", "{}", metrics.dump());
+        assert_eq!(group("istio_tcp_connections_opened_total"), retry_group);
     }
 
     #[tokio::test]
