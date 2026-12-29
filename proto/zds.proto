@@ -11,8 +11,14 @@ enum Version {
   V1 = 1;
 }
 
+enum Capability {
+  CAPABILITY_UNSPECIFIED = 0;
+  DRAIN_WORKLOAD = 1;
+}
+
 message ZdsHello {
   Version version = 1;
+  repeated Capability capabilities = 2;
 }
 
 message WorkloadInfo {
@@ -23,7 +29,7 @@ message WorkloadInfo {
   string service_account = 3;
 }
 
-// Add a workload to the ztunnel. this will be accompanied by ancillary data contianing
+// Add a workload to the ztunnel. This will be accompanied by ancillary data containing
 // the workload's netns file descriptor.
 message AddWorkload {
   string uid = 1;
@@ -39,6 +45,14 @@ message KeepWorkload {
 // Delete a workload from the ztunnel. Ztunnel should shutdown the workload's proxy.
 message DelWorkload {
   string uid = 2;
+}
+
+// Sends a graceful GOAWAY on the workload's open inbound HBONE connections. New connections are
+// still accepted, and every CONNECT response says the workload is draining (x-istio-draining), so
+// clients that reconnect steer away from it. Requires DRAIN_WORKLOAD. Idempotent; unknown uids are
+// ignored.
+message DrainWorkload {
+  string uid = 1;
 }
 
 // Let ztunnel know that a full snapshot was sent. Ztunnel should reconcile its internal state
@@ -59,7 +73,9 @@ on new connection from ztunnel to CNI, the CNI agent
 - when the CNI finishes sending the content of its current cache, a SnapshotSent message will be sent.
 - the ztunnel will then remove any entries from its cache that were not sent up to this point (as these entries do not exist in the CNI
   cache, and must have been deleted). ztunnel will ack the SnapshotSent message.
-- from now on, ztunnel will expect only AddWorkload and DelWorkload messages.
+- from now on, ztunnel will expect only AddWorkload, DrainWorkload and DelWorkload messages.
+- the CNI may send DrainWorkload for a workload (if ztunnel advertised DRAIN_WORKLOAD), for
+  example when it starts terminating, and later sends DelWorkload once the workload is gone.
 */
 
 // Sent from CNI to ztunnel
@@ -69,6 +85,7 @@ message WorkloadRequest {
     KeepWorkload keep = 5;
     DelWorkload del = 2;
     SnapshotSent snapshot_sent = 3;
+    DrainWorkload drain = 6;
   }
 }
 

@@ -22,6 +22,7 @@ pub struct Metrics {
     pub(super) pending_proxy_count: Gauge,
     pub(super) proxies_started: Counter,
     pub(super) proxies_stopped: Counter,
+    pub(super) workload_drains: Counter,
 }
 
 impl Metrics {
@@ -46,6 +47,11 @@ impl Metrics {
             "proxies_stopped",
             "The total number of proxies that were stopped (unstable)",
             m.proxies_stopped.clone(),
+        );
+        registry.register(
+            "workload_drains",
+            "The total number of DrainWorkload requests applied to a running proxy (unstable)",
+            m.workload_drains.clone(),
         );
         m
     }

@@ -167,6 +167,23 @@ impl WorkloadProxyManagerState {
                 self.snapshot_names.insert(workload_uid);
                 Ok(())
             }
+            WorkloadMessage::DrainWorkload(workload_uid) => {
+                match self.workload_states.get(&workload_uid) {
+                    Some(workload_state) => {
+                        info!(
+                            uid = workload_uid.0,
+                            "pod drain request, sending GOAWAY on inbound HBONE connections"
+                        );
+                        workload_state.drain.drain_connections();
+                        self.metrics.workload_drains.inc();
+                    }
+                    None => debug!(
+                        uid = workload_uid.0,
+                        "pod drain request for workload without a running proxy, ignoring"
+                    ),
+                }
+                Ok(())
+            }
             WorkloadMessage::DelWorkload(workload_uid) => {
                 info!(
                     uid = workload_uid.0,
@@ -723,5 +740,59 @@ mod tests {
         let add = WorkloadMessage::AddWorkload(data);
 
         assert_matches!(state.process_msg(add).await, Err(_));
+    }
+
+    #[tokio::test]
+    async fn drain_workload_signals_open_connections() {
+        let fixture = fixture!();
+        let mut state = fixture.state;
+        state
+            .process_msg(WorkloadMessage::AddWorkload(WorkloadData {
+                netns: new_netns(),
+                workload_uid: uid(0),
+                workload_info: workload_info(),
+            }))
+            .await
+            .unwrap();
+        assert!(
+            !state.workload_states()[&uid(0)]
+                .drain
+                .connections_draining()
+        );
+
+        state
+            .process_msg(WorkloadMessage::DrainWorkload(uid(0)))
+            .await
+            .unwrap();
+        assert!(
+            state.workload_states()[&uid(0)]
+                .drain
+                .connections_draining()
+        );
+        assert_eq!(fixture.metrics.active_proxy_count.get(), 1);
+        assert!(state.workload_states().contains_key(&uid(0)));
+        assert_eq!(fixture.metrics.workload_drains.get(), 1);
+        state.drain().await;
+    }
+
+    #[tokio::test]
+    async fn drain_workload_without_a_proxy_is_ignored() {
+        let fixture = fixture!();
+        let mut state = fixture.state;
+        state
+            .process_msg(WorkloadMessage::DrainWorkload(uid(0)))
+            .await
+            .unwrap();
+        state
+            .process_msg(WorkloadMessage::WorkloadSnapshotSent)
+            .await
+            .unwrap();
+        state
+            .process_msg(WorkloadMessage::DrainWorkload(uid(1)))
+            .await
+            .unwrap();
+        assert!(state.workload_states().is_empty());
+        assert_eq!(fixture.metrics.workload_drains.get(), 0);
+        state.drain().await;
     }
 }
