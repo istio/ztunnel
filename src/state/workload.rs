@@ -1121,6 +1121,8 @@ pub enum WorkloadError {
     PrefixParse(#[from] ipnet::PrefixLenError),
     #[error("unknown enum: {0}")]
     EnumParse(String),
+    #[error("string match has no match type set")]
+    MissingStringMatchType,
     #[error("nonempty gateway address is missing address")]
     MissingGatewayAddress,
     #[error("decode error: {0}")]

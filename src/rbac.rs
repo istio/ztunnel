@@ -17,7 +17,7 @@ use ipnet::IpNet;
 use std::fmt;
 use std::fmt::{Display, Formatter};
 use std::net::SocketAddr;
-use tracing::{instrument, trace};
+use tracing::{instrument, trace, warn};
 use xds::istio::security::Address as XdsAddress;
 use xds::istio::security::Authorization as XdsRbac;
 use xds::istio::security::Match;
@@ -117,6 +117,18 @@ impl Authorization {
                     //   when: header x=y                =>  deny everything (fail closed)
                     if self.action == RbacAction::Allow && mg.is_empty() {
                         trace!(matches = false, "empty match");
+                        continue;
+                    }
+                    if mg.unsupported {
+                        // One of this match's conditions could not be represented, so we cannot
+                        // tell whether it holds. Resolve it the way that does not grant access:
+                        // an ALLOW match we cannot evaluate must not match, a DENY match must.
+                        let matches = self.action == RbacAction::Deny;
+                        trace!(%matches, "match has a condition we could not read");
+                        if matches {
+                            clause_match = true;
+                            break;
+                        }
                         continue;
                     }
                     // We need ALL of these to match. Within each type, ANY must match
@@ -238,11 +250,21 @@ pub struct RbacMatch {
     pub destination_ports: Vec<u16>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub not_destination_ports: Vec<u16>,
+    /// Set when the control plane sent a condition we could not represent, such as a string
+    /// match type we do not know about. The match is then resolved by action rather than by
+    /// its conditions, since the conditions we kept are not the whole match.
+    #[serde(skip_serializing_if = "is_false", default)]
+    pub unsupported: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl RbacMatch {
     fn is_empty(&self) -> bool {
-        self.namespaces.is_empty()
+        !self.unsupported
+            && self.namespaces.is_empty()
             && self.not_namespaces.is_empty()
             && self.service_accounts.is_empty()
             && self.not_service_accounts.is_empty()
@@ -367,60 +389,76 @@ impl TryFrom<XdsRbac> for Authorization {
     }
 }
 
+fn to_string_matches(matches: &[XdsStringMatch], unsupported: &mut bool) -> Vec<StringMatch> {
+    matches
+        .iter()
+        .filter_map(|m| match StringMatch::try_from(m) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                warn!("policy has a string match we cannot apply: {e}");
+                *unsupported = true;
+                None
+            }
+        })
+        .collect()
+}
+
+fn to_cidrs(addresses: &[XdsAddress], unsupported: &mut bool) -> Vec<IpNet> {
+    addresses
+        .iter()
+        .filter_map(|a| match IpNet::try_from(a) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                warn!("policy has an address we cannot apply: {e}");
+                *unsupported = true;
+                None
+            }
+        })
+        .collect()
+}
+
+fn to_ports(ports: &[u32], unsupported: &mut bool) -> Vec<u16> {
+    ports
+        .iter()
+        .filter_map(|p| match u16::try_from(*p) {
+            Ok(p) => Some(p),
+            Err(_) => {
+                warn!("policy has a port we cannot apply: {p}");
+                *unsupported = true;
+                None
+            }
+        })
+        .collect()
+}
+
 impl TryFrom<&Match> for RbacMatch {
     type Error = WorkloadError;
 
+    // A condition we cannot represent is recorded rather than quietly left out. Leaving one out
+    // drops the whole condition when it was the only entry of its type, and a match with no
+    // conditions of a type matches every connection, which grants more than was configured.
     fn try_from(resource: &Match) -> Result<Self, Self::Error> {
-        Ok(RbacMatch {
-            namespaces: resource.namespaces.iter().filter_map(From::from).collect(),
-            not_namespaces: resource
-                .not_namespaces
-                .iter()
-                .filter_map(From::from)
-                .collect(),
+        let mut unsupported = false;
+        let m = RbacMatch {
+            namespaces: to_string_matches(&resource.namespaces, &mut unsupported),
+            not_namespaces: to_string_matches(&resource.not_namespaces, &mut unsupported),
             service_accounts: resource.service_accounts.iter().map(From::from).collect(),
             not_service_accounts: resource
                 .not_service_accounts
                 .iter()
                 .map(From::from)
                 .collect(),
-            principals: resource.principals.iter().filter_map(From::from).collect(),
-            not_principals: resource
-                .not_principals
-                .iter()
-                .filter_map(From::from)
-                .collect(),
-            source_ips: resource
-                .source_ips
-                .iter()
-                .filter_map(|a| a.try_into().ok())
-                .collect(),
-            not_source_ips: resource
-                .not_source_ips
-                .iter()
-                .filter_map(|a| a.try_into().ok())
-                .collect(),
-            destination_ips: resource
-                .destination_ips
-                .iter()
-                .filter_map(|a| a.try_into().ok())
-                .collect(),
-            not_destination_ips: resource
-                .not_destination_ips
-                .iter()
-                .filter_map(|a| a.try_into().ok())
-                .collect(),
-            destination_ports: resource
-                .destination_ports
-                .iter()
-                .map(|p| *p as u16)
-                .collect(),
-            not_destination_ports: resource
-                .not_destination_ports
-                .iter()
-                .map(|p| *p as u16)
-                .collect(),
-        })
+            principals: to_string_matches(&resource.principals, &mut unsupported),
+            not_principals: to_string_matches(&resource.not_principals, &mut unsupported),
+            source_ips: to_cidrs(&resource.source_ips, &mut unsupported),
+            not_source_ips: to_cidrs(&resource.not_source_ips, &mut unsupported),
+            destination_ips: to_cidrs(&resource.destination_ips, &mut unsupported),
+            not_destination_ips: to_cidrs(&resource.not_destination_ips, &mut unsupported),
+            destination_ports: to_ports(&resource.destination_ports, &mut unsupported),
+            not_destination_ports: to_ports(&resource.not_destination_ports, &mut unsupported),
+            unsupported: false,
+        };
+        Ok(RbacMatch { unsupported, ..m })
     }
 }
 
@@ -434,14 +472,18 @@ impl TryFrom<&XdsAddress> for IpNet {
     }
 }
 
-impl From<&XdsStringMatch> for Option<StringMatch> {
-    fn from(resource: &XdsStringMatch) -> Self {
-        resource.match_type.as_ref().map(|m| match m {
-            MatchType::Exact(s) => StringMatch::Exact(s.into()),
-            MatchType::Prefix(s) => StringMatch::Prefix(s.into()),
-            MatchType::Suffix(s) => StringMatch::Suffix(s.into()),
-            MatchType::Presence(_) => StringMatch::Presence(),
-        })
+impl TryFrom<&XdsStringMatch> for StringMatch {
+    type Error = WorkloadError;
+
+    fn try_from(resource: &XdsStringMatch) -> Result<Self, Self::Error> {
+        match resource.match_type.as_ref() {
+            Some(MatchType::Exact(s)) => Ok(StringMatch::Exact(s.into())),
+            Some(MatchType::Prefix(s)) => Ok(StringMatch::Prefix(s.into())),
+            Some(MatchType::Suffix(s)) => Ok(StringMatch::Suffix(s.into())),
+            Some(MatchType::Presence(_)) => Ok(StringMatch::Presence()),
+            // Unset also covers a match type added by a newer control plane than this build.
+            None => Err(WorkloadError::MissingStringMatchType),
+        }
     }
 }
 
@@ -813,5 +855,76 @@ mod tests {
     #[test_case(StringMatch::Presence(), "", false; "presence mismatch")]
     fn string_match(matcher: StringMatch, matchee: &str, expect: bool) {
         assert_eq!(matcher.matches(matchee), expect)
+    }
+
+    // "allow namespace on port 8080", where the namespace condition uses a match type this
+    // build does not know about.
+    fn unreadable_namespace_match() -> Match {
+        Match {
+            namespaces: vec![XdsStringMatch { match_type: None }],
+            destination_ports: vec![8080],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rbac_records_conditions_it_cannot_read() {
+        let m = RbacMatch::try_from(&unreadable_namespace_match()).unwrap();
+        assert!(m.namespaces.is_empty());
+        assert!(m.unsupported);
+        // A match that holds only a condition we could not read is still a match.
+        assert!(!m.is_empty());
+
+        let m = RbacMatch::try_from(&Match {
+            source_ips: vec![XdsAddress {
+                address: bytes::Bytes::copy_from_slice(&[10, 0, 0, 0]),
+                length: 33,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(m.source_ips.is_empty());
+        assert!(m.unsupported);
+
+        // 65536 truncated to a u16 is port 0, a condition the policy never asked for.
+        let m = RbacMatch::try_from(&Match {
+            destination_ports: vec![65536],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(m.destination_ports.is_empty());
+        assert!(m.unsupported);
+
+        let m = RbacMatch::try_from(&Match {
+            namespaces: vec![XdsStringMatch {
+                match_type: Some(MatchType::Exact("namespace".to_string())),
+            }],
+            destination_ports: vec![8080],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(m.namespaces, vec![StringMatch::Exact("namespace".into())]);
+        assert!(!m.unsupported);
+    }
+
+    #[test]
+    fn rbac_condition_it_cannot_read_does_not_grant_access() {
+        let m = RbacMatch::try_from(&unreadable_namespace_match()).unwrap();
+
+        // Without the namespace condition this match covers every source on port 8080, so an
+        // ALLOW rule built from it must not match at all.
+        let allow = allow_policy("allow", vec![vec![vec![m.clone()]]]);
+        assert!(!allow.matches(&tls_conn()));
+        assert!(!allow.matches(&tls_conn_alt()));
+        assert!(!allow.matches(&plaintext_conn()));
+
+        // A DENY we cannot read in full has to deny rather than let the connection past.
+        let deny = Authorization {
+            action: RbacAction::Deny,
+            ..allow_policy("deny", vec![vec![vec![m]]])
+        };
+        assert!(deny.matches(&tls_conn()));
+        assert!(deny.matches(&tls_conn_alt()));
+        assert!(deny.matches(&plaintext_conn()));
     }
 }
