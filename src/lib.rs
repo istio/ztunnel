@@ -50,9 +50,18 @@ pub mod test_helpers;
 static PQC_ENABLED: LazyLock<bool> =
     LazyLock::new(|| env::var("COMPLIANCE_POLICY").unwrap_or_default() == "pqc");
 
+pub(crate) const TLS12_ENABLED_VAR: &str = "TLS12_ENABLED";
+pub(crate) const MESH_CIPHER_SUITES_VAR: &str = "MESH_CIPHER_SUITES";
+
 #[allow(dead_code)]
 static TLS12_ENABLED: LazyLock<bool> =
-    LazyLock::new(|| env::var("TLS12_ENABLED").unwrap_or_default() == "true");
+    LazyLock::new(|| env::var(TLS12_ENABLED_VAR).unwrap_or_default() == "true");
+
+// `Err` holds an operator-facing message, surfaced at startup by `construct_config`.
+static MESH_CIPHER_SUITES: LazyLock<Result<Vec<rustls::CipherSuite>, String>> =
+    LazyLock::new(|| {
+        tls::parse_cipher_suites(&env::var(MESH_CIPHER_SUITES_VAR).unwrap_or_default())
+    });
 
 /// Set `ENABLE_EXTENDED_SPIFFE_IDS=false` to accept only canonical SPIFFE IDs, as before extended
 /// IDs were supported. istiod has the same switch for sidecars: `PILOT_ENABLE_EXTENDED_SPIFFE_IDS`.
