@@ -18,11 +18,12 @@ use futures_core::ready;
 use h2::Reason;
 use std::io::Error;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::trace;
 
@@ -188,30 +189,120 @@ pub struct TokioH2Stream {
     buf: Bytes,
 }
 
-struct DropCounter {
-    // Whether the other end of this shared counter has already dropped.
-    // We only decrement if they have, so we do not double count
-    half_dropped: Arc<()>,
-    active_count: Arc<AtomicU16>,
+#[derive(Debug)]
+pub(crate) struct StreamCounter {
+    active: AtomicU16,
+    last_used_nanos: AtomicU64,
+    epoch: Instant,
+    stream_freed: Option<Arc<Notify>>,
 }
 
-impl DropCounter {
-    pub fn acquire(
-        active_count: &Arc<AtomicU16>,
-    ) -> (u16, Option<DropCounter>, Option<DropCounter>) {
-        let prev = active_count.fetch_add(1, Ordering::SeqCst);
-        let active_count = active_count.clone();
+impl StreamCounter {
+    pub(crate) fn new(epoch: Instant, stream_freed: Option<Arc<Notify>>) -> Self {
+        let counter = Self {
+            active: AtomicU16::new(0),
+            last_used_nanos: AtomicU64::new(0),
+            epoch,
+            stream_freed,
+        };
+        counter.touch();
+        counter
+    }
+
+    pub(crate) fn count(&self) -> u16 {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn last_used_nanos(&self) -> u64 {
+        self.last_used_nanos.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn touch(&self) {
+        let nanos = Instant::now()
+            .saturating_duration_since(self.epoch)
+            .as_nanos()
+            .try_into()
+            .unwrap_or(u64::MAX);
+        self.last_used_nanos.store(nanos, Ordering::Release);
+    }
+
+    pub(crate) fn try_reserve(self: &Arc<Self>, max_allowed: u16) -> Option<StreamPermit> {
+        let mut cur = self.active.load(Ordering::Acquire);
+        loop {
+            if cur >= max_allowed {
+                return None;
+            }
+            match self.active.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.touch();
+                    return Some(StreamPermit {
+                        counter: Some(self.clone()),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub(crate) fn acquire(self: &Arc<Self>) -> (u16, StreamPermit) {
+        let prev = self.active.fetch_add(1, Ordering::AcqRel);
+        self.touch();
+        (
+            prev,
+            StreamPermit {
+                counter: Some(self.clone()),
+            },
+        )
+    }
+
+    fn release(&self) {
+        // Stamp last-used before releasing the active count so the Release fetch_sub
+        // publishes the fresh idle timestamp to any reaper observing stream_count == 0.
+        self.touch();
+        let prev = self.active.fetch_sub(1, Ordering::AcqRel);
+        trace!("dropping H2Stream, has {} active streams left", prev - 1);
+        if let Some(stream_freed) = &self.stream_freed {
+            stream_freed.notify_one();
+        }
+    }
+}
+
+pub(crate) struct StreamPermit {
+    counter: Option<Arc<StreamCounter>>,
+}
+
+impl StreamPermit {
+    pub(crate) fn into_drop_counters(mut self) -> (DropCounter, DropCounter) {
+        let counter = self.counter.take().expect("stream permit already consumed");
         let half_dropped = Arc::new(());
         let d1 = DropCounter {
-            half_dropped: half_dropped.clone(),
-            active_count: active_count.clone(),
+            half_dropped: Some(half_dropped.clone()),
+            counter: counter.clone(),
         };
         let d2 = DropCounter {
-            half_dropped,
-            active_count,
+            half_dropped: Some(half_dropped),
+            counter,
         };
-        (prev, Some(d1), Some(d2))
+        (d1, d2)
     }
+}
+
+impl Drop for StreamPermit {
+    fn drop(&mut self) {
+        if let Some(counter) = self.counter.take() {
+            counter.release();
+        }
+    }
+}
+
+pub(crate) struct DropCounter {
+    half_dropped: Option<Arc<()>>,
+    counter: Arc<StreamCounter>,
 }
 
 impl H2Stream {
@@ -250,12 +341,8 @@ impl H2StreamWriteHalf {
 
 impl Drop for DropCounter {
     fn drop(&mut self) {
-        let mut half_dropped = Arc::new(());
-        std::mem::swap(&mut self.half_dropped, &mut half_dropped);
-        if Arc::into_inner(half_dropped).is_none() {
-            // other half already dropped
-            let left = self.active_count.fetch_sub(1, Ordering::SeqCst);
-            trace!("dropping H2Stream, has {} active streams left", left - 1);
+        if self.half_dropped.take().and_then(Arc::into_inner).is_some() {
+            self.counter.release();
         } else {
             trace!("dropping H2Stream, other half remains");
         }
@@ -1165,5 +1252,26 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
         // A peer's reset is propagated, but not reported as an error.
         assert!(server_copy.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn drop_counter_releases_only_after_both_halves_drop() {
+        let freed = Arc::new(Notify::new());
+        let counter = Arc::new(StreamCounter::new(Instant::now(), Some(freed.clone())));
+        let permit = counter.try_reserve(1).expect("slot should be available");
+        assert_eq!(counter.count(), 1);
+        let (d1, d2) = permit.into_drop_counters();
+
+        let notified = freed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        drop(d1);
+        assert_eq!(counter.count(), 1);
+        assert!(futures::poll!(&mut notified).is_pending());
+
+        drop(d2);
+        assert_eq!(counter.count(), 0);
+        assert!(futures::poll!(&mut notified).is_ready());
     }
 }

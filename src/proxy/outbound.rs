@@ -389,15 +389,8 @@ impl OutboundConnection {
         // For the inner one, we do it manually to avoid connection pooling.
         // Otherwise, we would only ever reach one workload in the remote cluster.
         // We also need to abort tasks the right way to get graceful terminations.
-        let wl_key = WorkloadKey {
-            src_id: req.source.identity(),
-            dst_id: req.final_sans.clone(),
-            src: remote_addr.ip(),
-            dst: req.actual_destination,
-        };
-
         let connector =
-            cert.outbound_connector(wl_key.dst_id.clone(), self.pi.crl_manager.clone())?;
+            cert.outbound_connector(req.final_sans.clone(), self.pi.crl_manager.clone())?;
         let tls_stream = super::with_deadline(
             deadline,
             super::HBONEHandshakeStage::InnerTls,
@@ -438,9 +431,9 @@ impl OutboundConnection {
                 self.pi.cfg.clone(),
                 tls_stream,
                 drain_rx,
-                wl_key,
                 revocation,
                 teardown,
+                None,
             ),
         )
         .await?;
