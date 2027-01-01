@@ -191,7 +191,7 @@ pub struct TokioH2Stream {
 struct DropCounter {
     // Whether the other end of this shared counter has already dropped.
     // We only decrement if they have, so we do not double count
-    half_dropped: Arc<()>,
+    half_dropped: Option<Arc<()>>,
     active_count: Arc<AtomicU16>,
 }
 
@@ -203,11 +203,11 @@ impl DropCounter {
         let active_count = active_count.clone();
         let half_dropped = Arc::new(());
         let d1 = DropCounter {
-            half_dropped: half_dropped.clone(),
+            half_dropped: Some(half_dropped.clone()),
             active_count: active_count.clone(),
         };
         let d2 = DropCounter {
-            half_dropped,
+            half_dropped: Some(half_dropped),
             active_count,
         };
         (prev, Some(d1), Some(d2))
@@ -250,9 +250,7 @@ impl H2StreamWriteHalf {
 
 impl Drop for DropCounter {
     fn drop(&mut self) {
-        let mut half_dropped = Arc::new(());
-        std::mem::swap(&mut self.half_dropped, &mut half_dropped);
-        if Arc::into_inner(half_dropped).is_none() {
+        if self.half_dropped.take().and_then(Arc::into_inner).is_some() {
             // other half already dropped
             let left = self.active_count.fetch_sub(1, Ordering::SeqCst);
             trace!("dropping H2Stream, has {} active streams left", left - 1);
@@ -1165,5 +1163,31 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
         // A peer's reset is propagated, but not reported as an error.
         assert!(server_copy.await.unwrap().is_ok());
+    }
+
+    #[test]
+    fn drop_counter_decrements_only_after_both_halves_drop() {
+        let active_count = Arc::new(AtomicU16::new(0));
+
+        let (prev, d1, d2) = DropCounter::acquire(&active_count);
+        assert_eq!(prev, 0);
+        assert_eq!(active_count.load(Ordering::SeqCst), 1);
+
+        drop(d1);
+        assert_eq!(active_count.load(Ordering::SeqCst), 1);
+
+        drop(d2);
+        assert_eq!(active_count.load(Ordering::SeqCst), 0);
+
+        // Dropping in the opposite order behaves identically.
+        let (prev, d1, d2) = DropCounter::acquire(&active_count);
+        assert_eq!(prev, 0);
+        assert_eq!(active_count.load(Ordering::SeqCst), 1);
+
+        drop(d2);
+        assert_eq!(active_count.load(Ordering::SeqCst), 1);
+
+        drop(d1);
+        assert_eq!(active_count.load(Ordering::SeqCst), 0);
     }
 }
