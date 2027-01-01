@@ -15,7 +15,7 @@
 use crate::baggage::{Baggage, parse_baggage_header};
 use crate::config;
 use crate::identity::Identity;
-use crate::proxy::h2::{Teardown, TeardownCause};
+use crate::proxy::h2::{StreamCounter, StreamPermit, Teardown, TeardownCause};
 use crate::proxy::{BAGGAGE_HEADER, Error};
 use crate::tls::revocation::{self, RevocationHandle};
 use bytes::{Buf, Bytes};
@@ -27,11 +27,12 @@ use std::fmt::{Display, Formatter};
 use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::oneshot;
 use tokio::sync::watch::Receiver;
+use tokio::sync::{Notify, oneshot};
+use tokio::time::Instant;
 use tracing::{Instrument, debug, error, trace, warn};
 
 #[derive(Debug, Clone)]
@@ -39,13 +40,12 @@ use tracing::{Instrument, debug, error, trace, warn};
 pub struct H2ConnectClient {
     sender: SendRequest<Bytes>,
     pub max_allowed_streams: u16,
-    stream_count: Arc<AtomicU16>,
-    wl_key: WorkloadKey,
+    stream_count: Arc<StreamCounter>,
     /// Set by the connection driver before it tears the connection down, for its streams to report.
     teardown: TeardownCause,
 }
 
-#[derive(PartialEq, Eq, Hash, Clone, Debug)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Debug)]
 pub struct WorkloadKey {
     pub src_id: Identity,
     pub dst_id: Vec<Identity>,
@@ -67,44 +67,71 @@ impl Display for WorkloadKey {
     }
 }
 
-impl H2ConnectClient {
-    pub fn is_for_workload(&self, wl_key: &WorkloadKey) -> Result<(), crate::proxy::Error> {
-        if !(self.wl_key == *wl_key) {
-            Err(crate::proxy::Error::Generic(
-                "connection does not match workload key!".into(),
-            ))
-        } else {
-            Ok(())
-        }
-    }
+pub(crate) enum ConnReadiness {
+    Busy,
+    Dead,
+}
 
-    // will_be_at_max_streamcount checks if a stream will be maxed out if we send one more request on it
-    pub fn will_be_at_max_streamcount(&self) -> bool {
-        let future_count = self.stream_count.load(Ordering::Relaxed) + 1;
-        trace!(
-            "checking streamcount: {future_count} >= {}",
-            self.max_allowed_streams
-        );
-        future_count >= self.max_allowed_streams
+pub(crate) struct ReservedClient {
+    client: H2ConnectClient,
+    permit: StreamPermit,
+}
+
+impl ReservedClient {
+    pub(crate) async fn send_request(
+        mut self,
+        req: http::Request<()>,
+    ) -> Result<(crate::proxy::h2::H2Stream, Option<Baggage>), Error> {
+        self.client.send_request_with_permit(req, self.permit).await
     }
 
     #[cfg(test)]
-    pub fn stream_count(&self) -> u16 {
-        self.stream_count.load(Ordering::SeqCst)
+    pub(crate) fn client(&self) -> &H2ConnectClient {
+        &self.client
+    }
+}
+
+impl H2ConnectClient {
+    pub(crate) fn stream_count(&self) -> u16 {
+        self.stream_count.count()
     }
 
-    pub fn ready_to_use(&mut self) -> bool {
+    pub(crate) fn last_used_nanos(&self) -> u64 {
+        self.stream_count.last_used_nanos()
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        let mut probe = self.sender.clone();
         let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
-        match self.sender.poll_ready(cx) {
-            Poll::Ready(Ok(_)) => true,
-            // We may have gotten GoAway, etc
-            Poll::Ready(Err(_)) => false,
-            Poll::Pending => {
-                // Given our current usage, I am not sure this can ever be the case.
-                // If it is, though, err on the safe side and do not use the connection
-                warn!("checked out connection is Pending, skipping");
-                false
-            }
+        matches!(probe.poll_ready(cx), Poll::Ready(Err(_)))
+    }
+
+    pub(crate) fn try_reserve_stream(&self) -> Result<ReservedClient, ConnReadiness> {
+        if self.stream_count.count() >= self.max_allowed_streams {
+            return Err(ConnReadiness::Busy);
+        }
+
+        // Clone for ReservedClient and check whether the connection has already closed.
+        let mut candidate = self.clone();
+        let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
+        if let Poll::Ready(Err(_)) = candidate.sender.poll_ready(cx) {
+            return Err(ConnReadiness::Dead);
+        }
+
+        match self.stream_count.try_reserve(self.max_allowed_streams) {
+            Some(permit) => Ok(ReservedClient {
+                client: candidate,
+                permit,
+            }),
+            None => Err(ConnReadiness::Busy),
+        }
+    }
+
+    pub(crate) fn reserve_initial_stream(&self) -> ReservedClient {
+        let (_prev, permit) = self.stream_count.acquire();
+        ReservedClient {
+            client: self.clone(),
+            permit,
         }
     }
 
@@ -112,18 +139,27 @@ impl H2ConnectClient {
         &mut self,
         req: http::Request<()>,
     ) -> Result<(crate::proxy::h2::H2Stream, Option<Baggage>), Error> {
-        let (cur, dropped1, dropped2) = crate::proxy::h2::DropCounter::acquire(&self.stream_count);
+        let (cur, permit) = self.stream_count.acquire();
         trace!(current_streams = cur, "sending request");
+        self.send_request_with_permit(req, permit).await
+    }
+
+    async fn send_request_with_permit(
+        &mut self,
+        req: http::Request<()>,
+        permit: StreamPermit,
+    ) -> Result<(crate::proxy::h2::H2Stream, Option<Baggage>), Error> {
         let (send, recv, baggage) = self.internal_send(req).await?;
+        let (dropped1, dropped2) = permit.into_drop_counters();
 
         let read = crate::proxy::h2::H2StreamReadHalf {
             recv_stream: recv,
-            _dropped: dropped1,
+            _dropped: Some(dropped1),
             teardown: self.teardown.clone(),
         };
         let write = crate::proxy::h2::H2StreamWriteHalf {
             send_stream: send,
-            _dropped: dropped2,
+            _dropped: Some(dropped2),
             teardown: self.teardown.clone(),
         };
         let h2 = crate::proxy::h2::H2Stream { read, write };
@@ -152,9 +188,9 @@ pub async fn spawn_connection(
     cfg: Arc<config::Config>,
     s: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     driver_drain: Receiver<bool>,
-    wl_key: WorkloadKey,
     revocation: Option<RevocationHandle>,
     teardown: TeardownCause,
+    pool_notify: Option<(Instant, Arc<Notify>)>,
 ) -> Result<H2ConnectClient, Error> {
     let mut builder = h2::client::Builder::new();
     builder
@@ -192,11 +228,14 @@ pub async fn spawn_connection(
         .in_current_span(),
     );
 
+    let (epoch, stream_freed) = match pool_notify {
+        Some((epoch, notify)) => (epoch, Some(notify)),
+        None => (Instant::now(), None),
+    };
     let c = H2ConnectClient {
         sender: send_req,
-        stream_count: Arc::new(AtomicU16::new(0)),
+        stream_count: Arc::new(StreamCounter::new(epoch, stream_freed)),
         max_allowed_streams,
-        wl_key,
         teardown,
     };
     Ok(c)
@@ -274,15 +313,6 @@ mod tests {
     use futures_util::future::poll_fn;
     use std::pin::Pin;
 
-    fn wl_key() -> WorkloadKey {
-        WorkloadKey {
-            src_id: Identity::default(),
-            dst_id: vec![Identity::default()],
-            src: IpAddr::from([127, 0, 0, 1]),
-            dst: SocketAddr::from(([127, 0, 0, 2], 15008)),
-        }
-    }
-
     fn connect_request() -> http::Request<()> {
         http::Request::builder()
             .method(http::Method::CONNECT)
@@ -308,9 +338,9 @@ mod tests {
             Arc::new(crate::test_helpers::test_config()),
             client_io,
             drain_rx,
-            wl_key(),
             None,
             TeardownCause::default(),
+            None,
         )
         .await
         .unwrap();
@@ -350,9 +380,9 @@ mod tests {
             Arc::new(crate::test_helpers::test_config()),
             client_io,
             drain_rx,
-            wl_key(),
             None,
             TeardownCause::default(),
+            None,
         )
         .await
         .unwrap();
